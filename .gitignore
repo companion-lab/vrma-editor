@@ -47,3 +47,6 @@ tsconfig.tsbuildinfo
 ehthumbs.db
 Thumbs.db
 
+# Local test assets (never commit motion-reference videos)
+assets/video example/
+
