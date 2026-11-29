@@ -13,7 +13,11 @@
 // Monocular limitation: the world landmarks are hip-centered and the image
 // depth is relative, so hips translation is recovered from image landmarks in
 // the screen plane only (vertical bob + lateral sway); forward/backward hip
-// travel is not recoverable and stays at 0.
+// travel is not recoverable and stays at 0. The screen-plane measure is
+// relative to the video frame, not to any floor the model knows about — the
+// track is anchored (median stance height → canonical rest height, median
+// lateral position → origin) so the clip plays standing ON the model's ground
+// instead of at frame-bottom height.
 //
 // Fingers: MediaPipe's hand landmarker (21 landmarks per hand, up to two
 // hands) runs alongside the pose landmarker. Each detected hand is matched to
@@ -69,6 +73,12 @@ const REST_UP = new Vector3(0, 1, 0);
 const REST_DOWN = new Vector3(0, -1, 0);
 const REST_FWD = new Vector3(0, 0, 1); // toes AND thumbs (palm-down T-pose) point forward
 
+/** Canonical hips height at rest in the authoring space (see restHipsY). The
+ *  tracked stance height is anchored here — the video says nothing about the
+ *  model's floor, so absolute frame-bottom heights would plant the clip at an
+ *  arbitrary depth. */
+const REST_HIPS_Y = 1;
+
 export interface RetargetInfo {
   /** Clip name (usually the video file name). */
   name: string;
@@ -113,8 +123,9 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
    *  reduction so a well-tracked but barely-moving bone (few keys after
    *  reduction) is not misreported as sparse. */
   const measuredFrames = new Map<string, number>();
-  const hipsAcc: PosKey[] = [];
-  let hipsRest: Vector3 | null = null;
+  /** Raw screen-plane hips measures, anchored into canonical space after the
+   *  loop (the anchor needs every frame, not just the first). */
+  const rawHips: { t: number; p: Vector3 }[] = [];
 
   for (const frame of frames) {
     const r = retargetFrame(frame, info, mirror);
@@ -125,12 +136,27 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
       if (!keys) rotAcc.set(bone, (keys = []));
       keys.push({ id: allocKeyId(), t: frame.t - info.start, q: [q.x, q.y, q.z, q.w] });
     }
-    if (r.hips) {
-      if (!hipsRest) hipsRest = r.hips.clone();
-      const p = r.hips.clone().sub(hipsRest);
+    if (r.hips) rawHips.push({ t: frame.t - info.start, p: r.hips.clone() });
+  }
+
+  // Anchor the hips track into canonical space: p must be ABSOLUTE (y ≈
+  // restHipsY at rest — applyPose replaces the model's hips translation with
+  // it), but the measurement is relative to the video frame. Median stance
+  // height maps to the canonical rest height and median lateral position to
+  // the origin, so bob/sway/jump survive as deviations while the clip plays
+  // standing on the model's ground; a frame-bottom-anchored track would sink
+  // it ~a full body height underground. Median (not first frame / mean) so
+  // jumps and outlier frames don't shift the anchor.
+  const hipsAcc: PosKey[] = [];
+  if (rawHips.length > 0) {
+    const anchorX = median(rawHips.map((h) => h.p.x));
+    const anchorY = median(rawHips.map((h) => h.p.y));
+    for (const h of rawHips) {
+      const p = h.p.clone().sub(new Vector3(anchorX, anchorY, 0));
+      p.y += REST_HIPS_Y;
       // Clamp so a few bad frames can't throw the clip into orbit.
       p.clampScalar(-2, 2);
-      hipsAcc.push({ id: allocKeyId(), t: frame.t - info.start, p: [p.x, p.y, p.z] });
+      hipsAcc.push({ id: allocKeyId(), t: h.t, p: [p.x, p.y, p.z] });
     }
   }
 
@@ -160,7 +186,7 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
       rotTracks,
       hipsTrack,
       exprTracks: {},
-      restHipsY: 1, // authoring rig ≈ real-human meter space
+      restHipsY: REST_HIPS_Y, // authoring rig ≈ real-human meter space
     },
     tracks,
     hipsKeys: hipsTrack.length,
@@ -175,7 +201,9 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
  *  flip); clip building packs them into RotKey/PosKey arrays. */
 export interface FrameResult {
   rot: Map<string, Quaternion>;
-  /** Hips position in canonical meters above screen-bottom / from screen-center (null = torso not visible). */
+  /** Raw screen-plane hips measure: meters above the frame bottom / from the
+   *  frame center (null = torso not visible). Anchored to canonical space by
+   *  retargetPoses — this raw value is NOT a valid hips track. */
   hips: Vector3 | null;
   mirror: boolean;
 }
@@ -364,6 +392,13 @@ function mid(a: Vector3, b: Vector3): Vector3 {
 
 function midImg(a: MocapLandmark, b: MocapLandmark): { x: number; y: number } {
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = s.length >> 1;
+  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
 }
 
 // --- Track post-processing ---
