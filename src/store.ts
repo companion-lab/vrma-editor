@@ -219,6 +219,7 @@ import {
 } from './lib/animation';
 import { BONE_ORDER, BONE_ORDER_INDEX } from './lib/humanoid';
 import { applyExpressionWeight, syncModelEdits } from './lib/vrmedit/live';
+import { paintSessionRedo, paintSessionUndo } from './lib/vrmedit/paint';
 import { applyAssetVisibilityAll, type PartCategory, type PartId } from './lib/vrmedit/parts';
 import { computeReplaced, detachAllWorn, syncWorn, type WornRef } from './lib/wardrobe/wear';
 import { AUTO_REPLACE_CATEGORIES } from './lib/wardrobe/sources';
@@ -1596,6 +1597,10 @@ export const useEditor = create<EditorState>()((set, get) => ({
   },
 
   undo: () =>
+    // While the texture painter is open, step through its own layer-aware
+    // history first (an older flattened snapshot can't be mapped back into
+    // the layer stack); fall through to the store history once exhausted.
+    paintSessionUndo() ||
     set((s) => {
       const prev = s.past[s.past.length - 1];
       if (!prev) return s;
@@ -1656,6 +1661,7 @@ export const useEditor = create<EditorState>()((set, get) => ({
     }),
 
   redo: () =>
+    paintSessionRedo() ||
     set((s) => {
       const next = s.future[s.future.length - 1];
       if (!next) return s;

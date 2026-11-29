@@ -99,6 +99,37 @@ type TexImage = ImageBitmap | HTMLImageElement;
 
 const MAX_TEX_SIZE = 4096;
 
+// --- Internal paint history (Photoshop-style undo for the open session) ---
+// Every mutating operation snapshots the full layer stack first (canvas
+// clones, memory-capped, coalesced for slider/drag spam). While the painter
+// dialog is open, store undo/redo consult the session first
+// (paintSessionUndo/paintSessionRedo) so Ctrl+Z walks paint history without
+// flattening the layer stack; once the paint history is exhausted it falls
+// through to the store's texture-level undo, which still collapses the stack
+// when an older flattened snapshot comes back.
+
+const MAX_HISTORY_STEPS = 20;
+const MAX_HISTORY_BYTES = 192 << 20;
+const HISTORY_COALESCE_MS = 500;
+
+/** Immutable copy of one layer's state (canvas clone + params). */
+interface LayerSnapshot {
+  id: number;
+  name: string;
+  visible: boolean;
+  opacity: number;
+  blend: LayerBlend;
+  image?: ImageTransform;
+  content: HTMLCanvasElement;
+}
+
+/** One undo step: the whole stack as it was before a mutation. */
+interface HistoryStep {
+  layers: LayerSnapshot[];
+  activeLayerId: number;
+  bytes: number;
+}
+
 export class PaintSession {
   readonly vrm: VRM;
   readonly matName: string;
@@ -125,12 +156,27 @@ export class PaintSession {
   // Bottom-to-top; every layer canvas matches this.canvas's size. Invariants:
   // at least one layer, activeLayerId always valid, and this.canvas always
   // equals the composite of the visible layers (recomposite() after changes).
-  readonly layers: PaintLayer[] = [];
+  // Reassigned wholesale by history restore (the array itself is never
+  // mutated in place elsewhere).
+  layers: PaintLayer[] = [];
   activeLayerId = 0;
   /** Bumped on every layer/param change (drives the panel + thumbnails). */
   layerVersion = 0;
   /** UI hook — fired whenever the layer stack changes. */
   onLayersChange: (() => void) | null = null;
+
+  // --- Internal undo/redo state ---
+  private history: HistoryStep[] = [];
+  private redoStack: HistoryStep[] = [];
+  private historyBytes = 0;
+  private lastHistoryTag: string | null = null;
+  private lastHistoryTagTime = 0;
+  /** True between beginStroke/endStroke (3D mode restarts strokes on seams). */
+  private strokeActive = false;
+  /** The current layer drag's history step is pushed lazily on first move. */
+  private dragHistoryPushed = false;
+  /** Store sync after internal undo/redo (wired by the painter dialog). */
+  onSync?: (file: File) => void;
 
   // --- Selection (Photoshop-style) ---
   // The selection is an alpha mask (white = selected). `selectionPath` keeps
@@ -235,12 +281,14 @@ export class PaintSession {
     };
   }
 
-  /** Replace the whole stack with a single layer; `paint` seeds its content. */
+  /** Replace the whole stack with a single layer; `paint` seeds its content.
+   * The old paint history refers to the replaced stack, so it is dropped. */
   private resetLayers(name: string, paint?: (ctx: CanvasRenderingContext2D) => void): PaintLayer {
     const layer = this.makeLayer(name, paint);
     this.layers.length = 0;
     this.layers.push(layer);
     this.activeLayerId = layer.id;
+    this.clearPaintHistory();
     this.recomposite();
     this.bumpLayers();
     return layer;
@@ -281,6 +329,7 @@ export class PaintSession {
 
   /** New empty layer above the active one, which becomes active. */
   addLayer(name?: string): PaintLayer {
+    this.pushHistory();
     const layer = this.makeLayer(name ?? `Layer ${this.layers.length + 1}`);
     this.layers.splice(this.layerIndex(this.activeLayerId) + 1, 0, layer);
     this.activeLayerId = layer.id;
@@ -291,6 +340,7 @@ export class PaintSession {
   /** Add a placed image as its own layer above the active one — its transform
    * stays live so the Move tool / sliders can edit it at any time. */
   addImageLayer(img: HTMLImageElement | ImageBitmap, name: string): PaintLayer {
+    this.pushHistory();
     const w = 'naturalWidth' in img ? img.naturalWidth : img.width;
     const h = 'naturalHeight' in img ? img.naturalHeight : img.height;
     const fit = Math.min((this.canvas.width * 0.8) / w, (this.canvas.height * 0.8) / h, 1);
@@ -315,6 +365,7 @@ export class PaintSession {
   duplicateLayer(id: number = this.activeLayerId): void {
     const src = this.findLayer(id);
     if (!src) return;
+    this.pushHistory();
     const copy = this.makeLayer(`${src.name} copy`);
     copy.ctx.drawImage(src.canvas, 0, 0);
     copy.visible = src.visible;
@@ -331,6 +382,7 @@ export class PaintSession {
     if (this.layers.length <= 1) return;
     const i = this.layerIndex(id);
     if (i < 0) return;
+    this.pushHistory();
     this.layers.splice(i, 1);
     this.activeLayerId = this.layers[Math.min(i, this.layers.length - 1)]!.id;
     this.recomposite();
@@ -342,6 +394,7 @@ export class PaintSession {
     const i = this.layerIndex(id);
     const j = i + dir;
     if (i < 0 || j < 0 || j >= this.layers.length) return;
+    this.pushHistory();
     const [l] = this.layers.splice(i, 1);
     this.layers.splice(j, 0, l);
     this.recomposite();
@@ -352,6 +405,7 @@ export class PaintSession {
   mergeDown(id: number = this.activeLayerId): void {
     const i = this.layerIndex(id);
     if (i <= 0) return; // nothing below to merge into
+    this.pushHistory();
     const upper = this.layers[i]!;
     const lower = this.layers[i - 1]!;
     lower.ctx.save();
@@ -368,6 +422,7 @@ export class PaintSession {
 
   /** Composite all visible layers into a single bottom-to-top replacement. */
   flatten(): void {
+    this.pushHistory();
     const flat = this.makeLayer('Flattened');
     for (const l of this.layers) {
       if (!l.visible || l.opacity <= 0) continue;
@@ -394,6 +449,7 @@ export class PaintSession {
   setLayerVisible(id: number, visible: boolean): void {
     const l = this.findLayer(id);
     if (!l || l.visible === visible) return;
+    this.pushHistory(`visible:${id}`);
     l.visible = visible;
     this.recomposite();
     this.bumpLayers();
@@ -402,6 +458,7 @@ export class PaintSession {
   setLayerOpacity(id: number, opacity: number): void {
     const l = this.findLayer(id);
     if (!l) return;
+    this.pushHistory(`opacity:${id}`);
     l.opacity = Math.min(1, Math.max(0, opacity));
     this.recomposite();
     this.bumpLayers();
@@ -410,6 +467,7 @@ export class PaintSession {
   setLayerBlend(id: number, blend: LayerBlend): void {
     const l = this.findLayer(id);
     if (!l || l.blend === blend) return;
+    this.pushHistory(`blend:${id}`);
     l.blend = blend;
     this.recomposite();
     this.bumpLayers();
@@ -418,6 +476,7 @@ export class PaintSession {
   renameLayer(id: number, name: string): void {
     const l = this.findLayer(id);
     if (!l) return;
+    this.pushHistory(`rename:${id}`);
     l.name = name.trim() || l.name;
     this.bumpLayers();
   }
@@ -426,6 +485,7 @@ export class PaintSession {
   setImageTransform(id: number, patch: Partial<Pick<ImageTransform, 'x' | 'y' | 'scale' | 'rotation'>>): void {
     const l = this.findLayer(id);
     if (!l?.image) return;
+    this.pushHistory(`transform:${id}`);
     if (patch.scale !== undefined) l.image.scale = Math.min(8, Math.max(0.02, patch.scale));
     if (patch.rotation !== undefined) l.image.rotation = patch.rotation;
     if (patch.x !== undefined) l.image.x = patch.x;
@@ -439,6 +499,7 @@ export class PaintSession {
   rasterizeImageLayer(id: number = this.activeLayerId): void {
     const l = this.findLayer(id);
     if (!l?.image) return;
+    this.pushHistory('rasterize');
     this.drawImageTransformed(l.ctx, l.image);
     l.image = undefined;
     this.recomposite();
@@ -467,6 +528,7 @@ export class PaintSession {
   beginLayerDrag(): void {
     const l = this.active();
     this.dragLayer = l;
+    this.dragHistoryPushed = false;
     if (l.image) {
       this.dragStart = { x: l.image.x, y: l.image.y };
     } else {
@@ -484,6 +546,7 @@ export class PaintSession {
   beginLayerResize(corner: number): boolean {
     const l = this.active();
     if (!l?.image) return false;
+    this.dragHistoryPushed = false;
     const corners = imageLayerCorners(l.image);
     const anchor = corners[(corner + 2) % 4]!;
     const grabbed = corners[corner]!;
@@ -506,6 +569,10 @@ export class PaintSession {
   dragLayerBy(dx: number, dy: number): void {
     const l = this.dragLayer;
     if (!l || this.resizeCtx) return;
+    if (!this.dragHistoryPushed) {
+      this.pushHistory('layer-drag');
+      this.dragHistoryPushed = true;
+    }
     if (l.image && this.dragStart) {
       l.image.x = this.dragStart.x + dx;
       l.image.y = this.dragStart.y + dy;
@@ -526,6 +593,10 @@ export class PaintSession {
     const l = this.dragLayer;
     const r = this.resizeCtx;
     if (!l?.image || !r) return;
+    if (!this.dragHistoryPushed) {
+      this.pushHistory('corner-resize');
+      this.dragHistoryPushed = true;
+    }
     const proj = ((x - r.anchor.x) * r.unit.x + (y - r.anchor.y) * r.unit.y) / r.length;
     const f = Math.min(8 / r.scale, Math.max(0.02 / r.scale, proj));
     l.image.scale = r.scale * f;
@@ -541,7 +612,120 @@ export class PaintSession {
     this.dragSnapshot = null;
     this.dragStart = null;
     this.resizeCtx = null;
+    this.dragHistoryPushed = false;
     if (moved) this.bumpLayers();
+  }
+
+  // --- Internal paint history ---
+
+  private snapshotLayer(l: PaintLayer): LayerSnapshot {
+    const content = document.createElement('canvas');
+    content.width = l.canvas.width;
+    content.height = l.canvas.height;
+    content.getContext('2d')!.drawImage(l.canvas, 0, 0);
+    return {
+      id: l.id,
+      name: l.name,
+      visible: l.visible,
+      opacity: l.opacity,
+      blend: l.blend,
+      image: l.image ? { ...l.image } : undefined,
+      content,
+    };
+  }
+
+  private stackStep(): HistoryStep {
+    const layers = this.layers.map((l) => this.snapshotLayer(l));
+    const bytes = layers.reduce((n, l) => n + l.content.width * l.content.height * 4, 0);
+    return { layers, activeLayerId: this.activeLayerId, bytes };
+  }
+
+  /** Snapshot the current stack as an undo step (call BEFORE mutating).
+   * Same-tag pushes within HISTORY_COALESCE_MS merge into one step, so slider
+   * drags and layer drags record once. */
+  private pushHistory(tag?: string): void {
+    const now = performance.now();
+    if (tag && tag === this.lastHistoryTag && now - this.lastHistoryTagTime < HISTORY_COALESCE_MS) {
+      this.lastHistoryTagTime = now;
+      return;
+    }
+    this.lastHistoryTag = tag ?? null;
+    this.lastHistoryTagTime = now;
+    const step = this.stackStep();
+    this.history.push(step);
+    this.historyBytes += step.bytes;
+    this.redoStack = []; // a new action invalidates redo, standard behavior
+    while (this.history.length > 1 && (this.history.length > MAX_HISTORY_STEPS || this.historyBytes > MAX_HISTORY_BYTES)) {
+      const dropped = this.history.shift()!;
+      this.historyBytes -= dropped.bytes;
+    }
+  }
+
+  /** Swap in a snapshotted stack (resizes the canvas if the step predates a
+   * size change, dropping the selection with it). */
+  private restoreStep(step: HistoryStep): void {
+    const w = step.layers[0]?.content.width ?? this.canvas.width;
+    const h = step.layers[0]?.content.height ?? this.canvas.height;
+    const resized = w !== this.canvas.width || h !== this.canvas.height;
+    if (resized) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    this.layers = step.layers.map((s) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = s.content.width;
+      canvas.height = s.content.height;
+      const ctx = canvas.getContext('2d')!;
+      ctx.drawImage(s.content, 0, 0);
+      return {
+        id: s.id,
+        name: s.name,
+        canvas,
+        ctx,
+        visible: s.visible,
+        opacity: s.opacity,
+        blend: s.blend,
+        image: s.image ? { ...s.image } : undefined,
+      };
+    });
+    this.activeLayerId = this.layers.find((l) => l.id === step.activeLayerId)?.id
+      ?? this.layers[this.layers.length - 1]!.id;
+    if (resized && this.hasSelection) {
+      this.hasSelection = false;
+      this.selectionPath = null;
+      this.onSelectionChange?.();
+    }
+    this.recomposite();
+    this.bumpLayers();
+  }
+
+  /** Undo one paint step. False when the session history is empty (the caller
+   * then falls through to the store's undo). */
+  undoStep(): boolean {
+    const step = this.history.pop();
+    if (!step) return false;
+    this.historyBytes -= step.bytes;
+    this.redoStack.push(this.stackStep());
+    this.restoreStep(step);
+    return true;
+  }
+
+  redoStep(): boolean {
+    const step = this.redoStack.pop();
+    if (!step) return false;
+    const back = this.stackStep();
+    this.history.push(back);
+    this.historyBytes += back.bytes;
+    this.restoreStep(step);
+    return true;
+  }
+
+  /** Drop all paint history (external stack replacement / dispose). */
+  private clearPaintHistory(): void {
+    this.history = [];
+    this.redoStack = [];
+    this.historyBytes = 0;
+    this.lastHistoryTag = null;
   }
 
   /** Copy the material's current base texture into a fresh single-layer stack. */
@@ -576,15 +760,33 @@ export class PaintSession {
   }
 
   /**
-   * Redraw from whatever texture the live material currently holds (after
-   * undo/redo/reset). Undo/redo and material resets replace the material's
-   * map with a fresh texture and restore a flattened snapshot, so the layer
-   * stack collapses to a single layer carrying it — re-attach the canvas
-   * texture so subsequent strokes render on the model, and record `markFile`
-   * as the canvas's source so texture-source identity checks stay coherent.
+   * Reconcile with whatever texture the live material currently holds (after
+   * undo/redo/reset). History restores re-apply our committed PNGs as CLONED
+   * File objects, so identity checks fail even when the content is identical —
+   * when the restored file is just our newest commit coming back (name, size
+   * and timestamp match), the current layer stack still corresponds exactly to
+   * it, so keep the stack and only re-attach the canvas texture. Otherwise
+   * (older snapshot / original texture / reset) the flattened snapshot can't
+   * be decomposed into layers: collapse the stack to a single layer with it.
+   * Re-attaches the canvas texture so subsequent strokes render on the model,
+   * and records `markFile` as the canvas's source so texture-source identity
+   * checks stay coherent.
    */
   resyncFromLive(markFile?: File): void {
-    this.seedFromLive();
+    const map = materialsFor(this.vrm, this.matName)[0] as { map?: Texture } | undefined;
+    const liveIsOurs = map?.map === (this.texture as Texture | undefined);
+    if (!liveIsOurs && markFile && this.lastCommitFile
+      && markFile.name === this.lastCommitFile.name
+      && markFile.size === this.lastCommitFile.size
+      && markFile.lastModified === this.lastCommitFile.lastModified) {
+      // Restored content === our latest composite → the stack is still valid.
+      applyLiveTexture(this.vrm, this.matName, this.texture);
+      setTextureSource(this.texture, markFile);
+      this.texture.needsUpdate = true;
+      this.lastCommitFile = markFile;
+      return;
+    }
+    if (!liveIsOurs) this.seedFromLive();
     applyLiveTexture(this.vrm, this.matName, this.texture);
     if (markFile) setTextureSource(this.texture, markFile);
     else clearTextureSource(this.texture);
@@ -672,6 +874,7 @@ export class PaintSession {
     this.syncScratchSize();
     const layer = this.active();
     if (layer.image) this.rasterizeImageLayer(layer.id);
+    this.pushHistory('fill');
     const { width: w, height: h } = this.canvas;
     const lctx = layer.ctx;
     lctx.save();
@@ -693,6 +896,7 @@ export class PaintSession {
     this.syncScratchSize();
     const layer = this.active();
     if (layer.image) this.rasterizeImageLayer(layer.id);
+    this.pushHistory('clear');
     const { width: w, height: h } = this.canvas;
     const lctx = layer.ctx;
     lctx.save();
@@ -759,6 +963,11 @@ export class PaintSession {
 
   beginStroke(): void {
     this.syncScratchSize();
+    // One history step per stroke (3D mode re-calls beginStroke on seams).
+    if (!this.strokeActive) {
+      this.pushHistory();
+      this.strokeActive = true;
+    }
     const layer = this.active();
     // Painting on a placed image rasterizes it first (Photoshop behavior).
     if (layer.image) this.rasterizeImageLayer(layer.id);
@@ -865,6 +1074,7 @@ export class PaintSession {
 
   endStroke(): void {
     this.last = null;
+    this.strokeActive = false;
   }
 
   /** Read the current brush color at a composite pixel (eyedropper). */
@@ -913,6 +1123,7 @@ export class PaintSession {
    */
   importImageFile(file: File): Promise<void> {
     this.deselect();
+    this.pushHistory();
     return new Promise((resolve, reject) => {
       const url = URL.createObjectURL(file);
       const img = new Image();
@@ -942,8 +1153,37 @@ export class PaintSession {
   }
 
   dispose(): void {
+    this.clearPaintHistory();
+    if (ACTIVE_SESSION === this) ACTIVE_SESSION = null;
     this.texture.dispose();
   }
+}
+
+// While the texture-painter dialog is open it registers its session here so
+// store undo/redo step through paint history first (layers survive). Closing
+// the dialog unregisters it, returning undo/redo to the store's behavior.
+let ACTIVE_SESSION: PaintSession | null = null;
+
+export function setActivePaintSession(session: PaintSession | null): void {
+  ACTIVE_SESSION = session;
+}
+
+/** Undo one step of the open session's paint history (false → store undo).
+ * The restored composite is committed back into the store so "Save model"
+ * always matches what is on screen. */
+export function paintSessionUndo(): boolean {
+  const s = ACTIVE_SESSION;
+  if (!s || !s.undoStep()) return false;
+  void s.commit().then((f) => s.onSync?.(f)).catch(() => undefined);
+  return true;
+}
+
+/** Redo one step of the open session's paint history (false → store redo). */
+export function paintSessionRedo(): boolean {
+  const s = ACTIVE_SESSION;
+  if (!s || !s.redoStep()) return false;
+  void s.commit().then((f) => s.onSync?.(f)).catch(() => undefined);
+  return true;
 }
 
 const SESSIONS = new Map<string, PaintSession>();

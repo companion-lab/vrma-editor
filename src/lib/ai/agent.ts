@@ -7,7 +7,6 @@ import { executeTool, type ToolResult } from './execute';
 import { chatCompletion, loadSettings, type ContentPart, type WireMessage } from './provider';
 import { useEditor } from '../../store';
 
-const MAX_ITERATIONS = 30;
 /** Tool results longer than this are truncated before they go back in history. */
 const MAX_TOOL_CHARS = 24000;
 /** Screenshot data URLs are dropped from older history (the image was seen once). */
@@ -172,7 +171,9 @@ export function runAgent(
     try {
       let madeToolCalls = false;
       let nudges = 0;
-      for (let i = 0; i < MAX_ITERATIONS; i++) {
+      let round = 0;
+      while (true) {
+        round++;
         if (controller.signal.aborted) throw new Error('Stopped');
         pruneHistory(messages);
 
@@ -183,7 +184,7 @@ export function runAgent(
         // would never see the result — so assign one when missing.
         for (let ci = 0; ci < calls.length; ci++) {
           if (typeof calls[ci].id !== 'string' || !calls[ci].id) {
-            calls[ci].id = `call_${i}_${ci}_${Date.now().toString(36)}`;
+            calls[ci].id = `call_${round}_${ci}_${Date.now().toString(36)}`;
           }
         }
         messages.push({ role: 'assistant', content: assistant.content ?? '', tool_calls: calls.length ? calls : undefined });
@@ -243,9 +244,6 @@ export function runAgent(
           messages.push({ role: 'user', content: parts });
         }
       }
-      const msg = `Stopped after ${MAX_ITERATIONS} tool rounds.`;
-      onEvent({ kind: 'error', message: msg });
-      return msg;
     } catch (err) {
       const message =
         (err as Error).name === 'AbortError' ? 'Stopped by user' : ((err as Error)?.message ?? String(err));

@@ -45,6 +45,7 @@ import { resetMaterialLive, restoreMaterialTexture, textureSourceMatches } from 
 import {
   getPaintSession,
   imageLayerCorners,
+  setActivePaintSession,
   startPaint3D,
   stopPaint3D,
   type ImageTransform,
@@ -237,12 +238,15 @@ export function TexturePainter({ matName, onClose }: { matName: string; onClose:
       img.src = url;
     });
 
-  /** Place an image as its own layer — the Move tool takes over for dragging. */
+  /** Place an image as its own layer — the Move tool takes over for dragging.
+   * Commits right away so the store's textureFile reflects the placement even
+   * if the dialog closes before any drag/transform lands. */
   const placeImage = async (file: File) => {
     try {
       const img = await loadImageFile(file);
       session!.addImageLayer(img, file.name.replace(/\.[^.]+$/, ''));
       setTool('move');
+      void session!.commit().then(commitPaintEdit).catch((err) => console.error('Paint commit failed:', err));
     } catch (err) {
       console.error(err);
       useEditor.getState().setStatus('error', `Image import failed: ${(err as Error).message}`);
@@ -291,6 +295,19 @@ export function TexturePainter({ matName, onClose }: { matName: string; onClose:
     return () => {
       session.onSelectionChange = null;
       session.onLayersChange = null;
+    };
+  }, [session]);
+
+  // While the dialog is open, store undo/redo step through this session's
+  // paint history first; internal undo/redo sync the restored composite back
+  // into the store (same pipeline as a paint commit).
+  useEffect(() => {
+    if (!session) return;
+    setActivePaintSession(session);
+    session.onSync = (file) => commitPaintEdit(file);
+    return () => {
+      setActivePaintSession(null);
+      session.onSync = undefined;
     };
   }, [session]);
 

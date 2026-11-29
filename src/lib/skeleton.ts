@@ -1,7 +1,10 @@
-// Viewport skeleton overlay: x-ray joints + bone links built from the
-// normalized humanoid rig (the same nodes the editor animates and the gizmo
-// targets). Kept as a separate scene group — never parented into vrm.scene —
-// so model load/dispose cycles can't touch it.
+// Viewport skeleton overlay: x-ray joints + bone links built from the RAW
+// humanoid rig — the skinned bones the mesh deforms with, so the overlay
+// matches body-shape / proportion edits too. The normalized rig (what the
+// editor animates and the gizmo targets) is synced onto these raw nodes by
+// the humanoid update each frame, so they carry the final pose. Kept as a
+// separate scene group — never parented into vrm.scene — so model load/
+// dispose cycles can't touch it.
 //
 // Instances are re-positioned every frame from the bone nodes' world
 // matrices, so the overlay follows playback, scrubbing and gizmo dragging
@@ -9,7 +12,6 @@
 
 import * as THREE from 'three';
 import type { VRM } from '@pixiv/three-vrm';
-import { getNormNode } from './animation';
 import { resolveParent } from './humanoid';
 import type { PosKey, RotKey } from './vrma/parse';
 
@@ -84,7 +86,7 @@ export class SkeletonOverlay {
     this.setVisible(false);
   }
 
-  /** Rebuild for a model. Only bones with a normalized node are shown. */
+  /** Rebuild for a model. Only humanoid bones with a raw node are shown. */
   build(vrm: VRM) {
     this.clearMeshes();
     const humanoid = vrm.humanoid;
@@ -92,7 +94,7 @@ export class SkeletonOverlay {
 
     const nodes = new Map<string, THREE.Object3D>();
     for (const bone of Object.keys(humanoid.humanBones)) {
-      const node = getNormNode(vrm, bone);
+      const node = humanoid.getRawBoneNode(bone as never) as THREE.Object3D | undefined;
       if (node) nodes.set(bone, node);
     }
     const bones = [...nodes.keys()];
