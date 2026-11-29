@@ -4,6 +4,7 @@ import { useEditor } from '../store';
 import { extractPosesRange, loadVideoMeta, type VideoMeta } from '../lib/mocap/pose';
 import { retargetPoses } from '../lib/mocap/retarget';
 import { liveTracker } from '../lib/mocap/live';
+import { bakeMocapGround, type GroundBakeResult } from '../lib/ground';
 
 const FPS_OPTIONS = [10, 15, 24, 30];
 
@@ -113,6 +114,22 @@ export function MotionPanel() {
     useEditor.getState().setMotionVideo(url, file.name);
   };
 
+  // Contact-aware ground solve for a fresh retarget result: re-solves hips Y
+  // through the loaded model's own FK so tracked feet land on the floor where
+  // the subject stood (measured jumps/leg lifts keep their height). No model
+  // loaded → nothing to solve against; the raw track stands and the Ground
+  // button still works later.
+  const groundClip = (res: ReturnType<typeof retargetPoses>): GroundBakeResult | null => {
+    const st = useEditor.getState();
+    if (!st.vrm) return null;
+    const baked = bakeMocapGround(st.vrm, res.data, res.contacts, st.restHipsPos, st.restFeetY, st.modelEdits.boneScale, st.modelEdits.bodyShape);
+    if (baked.sampled > 0) {
+      res.data.hipsTrack = baked.hipsTrack;
+      res.hipsKeys = baked.hipsTrack.length;
+    }
+    return baked;
+  };
+
   const startLive = async () => {
     const st = useEditor.getState();
     if (!st.vrm) {
@@ -166,6 +183,7 @@ export function MotionPanel() {
       { name, start: 0, duration: res.duration, width: res.width, height: res.height },
       { smooth: liveSmooth, reductionDeg: 2 },
     );
+    groundClip(clip);
     const keys = Object.values(clip.tracks).reduce((n, k) => n + k, 0) + clip.hipsKeys;
     const s = useEditor.getState();
     s.addClips([clip.data]);
@@ -229,6 +247,7 @@ export function MotionPanel() {
         },
         { smooth, reductionDeg: 2 },
       );
+      groundClip(res);
 
       const coverage = extract.frames.length / Math.max(1, extract.totalFrames);
       const keys = Object.values(res.tracks).reduce((n, k) => n + k, 0) + res.hipsKeys;

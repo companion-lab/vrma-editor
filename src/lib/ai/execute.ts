@@ -9,6 +9,7 @@ import { allocKeyId, EASES, type Ease, type ExprKey, type PosKey, type RotKey, t
 import { buildVRMA } from '../vrma/build';
 import { extractPosesRange, loadVideoMeta } from '../mocap/pose';
 import { retargetPoses } from '../mocap/retarget';
+import { bakeMocapGround } from '../ground';
 import { exportEditedModel } from '../vrmedit/exportModel';
 import {
   applyAllBoneScales,
@@ -834,6 +835,20 @@ async function toolExtractMotion(args: {
     { smooth, reductionDeg: 2 },
   );
 
+  // Contact-aware ground solve with the loaded model: feet land on the floor
+  // where the subject stood; measured flight phases keep their height.
+  let groundInfo = '';
+  {
+    const s = useEditor.getState();
+    if (s.vrm) {
+      const g = bakeMocapGround(s.vrm, result.data, result.contacts, s.restHipsPos, s.restFeetY, s.modelEdits.boneScale, s.modelEdits.bodyShape);
+      if (g.sampled > 0) {
+        result.data.hipsTrack = g.hipsTrack;
+        groundInfo = g.maxDrop > 0.001 ? ` Feet grounded (lowered up to ${(g.maxDrop * 100).toFixed(0)}cm).` : ' Feet grounded.';
+      }
+    }
+  }
+
   const keys = Object.values(result.tracks).reduce((n, k) => n + k, 0) + result.hipsKeys;
   const coverage = extract.frames.length / Math.max(1, extract.totalFrames);
   const warnings: string[] = [];
@@ -861,6 +876,7 @@ async function toolExtractMotion(args: {
     tracks: result.tracks,
     hipsKeys: result.hipsKeys,
     keys,
+    ...(groundInfo ? { ground: groundInfo.trim() } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
 }

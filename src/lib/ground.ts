@@ -30,6 +30,16 @@ export interface GroundBakeResult {
   maxLift: number;
 }
 
+export interface GroundBakeOptions {
+  /** Contact mask: samples where it returns false keep the authored hips
+   *  height (airborne — jumps, leg lifts) instead of being pinned to the
+   *  floor. Omit to pin the lowest foot at every sample (manual Ground). */
+  groundedAt?: (t: number) => boolean;
+  /** Sample-count cap override (mocap import densifies to keep short flight
+   *  phases; the manual Ground pass stays sparse for editability). */
+  samples?: number;
+}
+
 /**
  * Resample `data` and rebuild its hips track so the lowest foot/toe joint
  * stays at its rest-pose height — the ground — for the whole loop.
@@ -42,7 +52,8 @@ export interface GroundBakeResult {
  *
  * This pins the LOWEST foot down at every sample — right for walking in
  * place, wrong when the character should leave the ground (jumps, sitting):
- * callers opt out for those.
+ * callers opt out for those, either by not calling this at all or via
+ * `opts.groundedAt` (mocap imports pass the tracked foot-contact timeline).
  */
 export function bakeGroundFeet(
   vrm: VRM,
@@ -51,6 +62,7 @@ export function bakeGroundFeet(
   restFeetY: number,
   boneScale: Record<string, number> = {},
   bodyShape: Record<string, number> = {},
+  opts: GroundBakeOptions = {},
 ): GroundBakeResult {
   const empty: GroundBakeResult = { hipsTrack: [], sampled: 0, maxDrop: 0, maxLift: 0 };
   const humanoid = vrm.humanoid;
@@ -70,8 +82,8 @@ export function bakeGroundFeet(
   const H = Math.max(0.1, restHips.y - restFeetY);
 
   // ~30 Hz, bounded: dense enough to keep the contact curve (kinks happen when
-  // the lowest foot switches), sparse enough to stay editable on the timeline.
-  const N = Math.min(96, Math.max(24, Math.round(duration * 30)));
+  // the lowest contact switches), sparse enough to stay editable on the timeline.
+  const N = Math.min(opts.samples ?? 96, Math.max(24, Math.round(duration * 30)));
   const authored: [number, number, number][] = [];
   const corr: number[] = [];
   for (let i = 0; i < N; i++) {
@@ -86,7 +98,9 @@ export function bakeGroundFeet(
     const p = data.hipsTrack.length > 0 ? sampleVec3(data.hipsTrack, t, TMP_V) : TMP_V.set(0, animRestY, 0);
     authored.push([p.x, p.y, p.z]);
     // Negative = body must move down (feet float), positive = up (penetrating).
-    corr.push(Math.max(-H, Math.min(0.5 * H, restFeetY - minY)));
+    // Airborne samples get no correction: the authored (tracked) height is the
+    // real signal there, and pinning would flatten jumps to the floor.
+    corr.push(opts.groundedAt && !opts.groundedAt(t) ? 0 : Math.max(-H, Math.min(0.5 * H, restFeetY - minY)));
   }
 
   // Circular 3-tap smoothing over the loop: kills the small kink where the
@@ -126,4 +140,44 @@ export function bakeGroundFeet(
     maxDrop: Math.max(0, -Math.min(...smooth)),
     maxLift: Math.max(0, Math.max(...smooth)),
   };
+}
+
+/** Contact-aware ground solve for mocap imports. Tracked leg poses never
+ *  exactly match the target model's leg geometry, so the retargeted feet hover
+ *  above the floor; this pass re-solves hips Y through the model's own FK so
+ *  the lowest foot lands exactly on the ground — but only where the tracked
+ *  subject actually had a foot at ground level (`contacts` from
+ *  retargetPoses). Frames the subject spent airborne keep their measured
+ *  height, so jumps and leg lifts survive. Denser sampling than the manual
+ *  Ground pass: mocap clips are dense, and short flight phases must not be
+ *  averaged away. */
+export function bakeMocapGround(
+  vrm: VRM,
+  data: VrmaData,
+  contacts: { t: number; grounded: boolean }[],
+  restHips: Vector3,
+  restFeetY: number,
+  boneScale: Record<string, number> = {},
+  bodyShape: Record<string, number> = {},
+): GroundBakeResult {
+  if (contacts.length === 0) {
+    return { hipsTrack: [], sampled: 0, maxDrop: 0, maxLift: 0 };
+  }
+  // Nearest-sample lookup over the uniform contact timeline.
+  const groundedAt = (t: number): boolean => {
+    let lo = 0;
+    let hi = contacts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (contacts[mid].t <= t) lo = mid + 1;
+      else hi = mid;
+    }
+    const a = contacts[Math.max(0, lo - 1)];
+    const b = contacts[Math.min(contacts.length - 1, lo)];
+    return (Math.abs(a.t - t) <= Math.abs(b.t - t) ? a : b).grounded;
+  };
+  return bakeGroundFeet(vrm, data, restHips, restFeetY, boneScale, bodyShape, {
+    groundedAt,
+    samples: 240,
+  });
 }

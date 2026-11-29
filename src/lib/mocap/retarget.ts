@@ -104,6 +104,10 @@ export interface RetargetResult {
   hipsKeys: number;
   /** Bones measured in < 40% of frames (usually occluded body parts). */
   sparseTracks: string[];
+  /** Foot-contact timeline (rebased times): frames where the tracked subject
+   *  had a foot at ground level. The importer's ground solve pins the model's
+   *  foot to the floor only on these frames. */
+  contacts: { t: number; grounded: boolean }[];
 }
 
 export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: RetargetOptions = {}): RetargetResult {
@@ -124,8 +128,9 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
    *  reduction) is not misreported as sparse. */
   const measuredFrames = new Map<string, number>();
   /** Raw screen-plane hips measures, anchored into canonical space after the
-   *  loop (the anchor needs every frame, not just the first). */
-  const rawHips: { t: number; p: Vector3 }[] = [];
+   *  loop (the anchor needs every frame, not just the first). `footY` rides
+   *  along for the foot-contact timeline. */
+  const rawHips: { t: number; p: Vector3; footY: number | null }[] = [];
 
   for (const frame of frames) {
     const r = retargetFrame(frame, info, mirror);
@@ -136,7 +141,7 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
       if (!keys) rotAcc.set(bone, (keys = []));
       keys.push({ id: allocKeyId(), t: frame.t - info.start, q: [q.x, q.y, q.z, q.w] });
     }
-    if (r.hips) rawHips.push({ t: frame.t - info.start, p: r.hips.clone() });
+    if (r.hips) rawHips.push({ t: frame.t - info.start, p: r.hips.clone(), footY: r.footLow });
   }
 
   // Anchor the hips track into canonical space: p must be ABSOLUTE (y ≈
@@ -148,6 +153,7 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
   // it ~a full body height underground. Median (not first frame / mean) so
   // jumps and outlier frames don't shift the anchor.
   const hipsAcc: PosKey[] = [];
+  let contacts: { t: number; grounded: boolean }[] = [];
   if (rawHips.length > 0) {
     const anchorX = median(rawHips.map((h) => h.p.x));
     const anchorY = median(rawHips.map((h) => h.p.y));
@@ -157,6 +163,22 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
       // Clamp so a few bad frames can't throw the clip into orbit.
       p.clampScalar(-2, 2);
       hipsAcc.push({ id: allocKeyId(), t: h.t, p: [p.x, p.y, p.z] });
+    }
+
+    // Foot-contact timeline: the subject's ground plane is estimated from the
+    // lowest ankle/toe heights (a low percentile — at least some frames in any
+    // walk/dance have a foot planted; the median would hover mid-step), and a
+    // frame counts as grounded when its lowest foot sits within a fraction of
+    // the stance height of that plane. The importer's ground solve pins the
+    // model's foot to the floor only on these frames, so measured jumps and
+    // leg lifts keep their height instead of being glued down.
+    const footYs = rawHips.map((h) => h.footY).filter((y): y is number => y != null);
+    if (footYs.length >= Math.max(4, rawHips.length * 0.2)) {
+      const groundY = percentile(footYs, 0.25);
+      const threshold = Math.max(0.12, 0.15 * (anchorY - groundY));
+      contacts = rawHips
+        .filter((h) => h.footY != null)
+        .map((h) => ({ t: h.t, grounded: h.footY! - groundY < threshold }));
     }
   }
 
@@ -191,6 +213,7 @@ export function retargetPoses(frames: PoseFrame[], info: RetargetInfo, opts: Ret
     tracks,
     hipsKeys: hipsTrack.length,
     sparseTracks,
+    contacts,
   };
 }
 
@@ -205,6 +228,9 @@ export interface FrameResult {
    *  frame center (null = torso not visible). Anchored to canonical space by
    *  retargetPoses — this raw value is NOT a valid hips track. */
   hips: Vector3 | null;
+  /** Lowest visible ankle/toe height above the frame bottom in the same
+   *  meters (null = not measurable). Feeds the foot-contact timeline. */
+  footLow: number | null;
   mirror: boolean;
 }
 
@@ -363,6 +389,9 @@ export function retargetFrame(frame: PoseFrame, info: RetargetInfo, prevMirror: 
   // Hips translation: image-space hip midpoint scaled to meters via the torso
   // length (world landmarks are metric). Screen plane only — x/y, z stays 0.
   let hips: Vector3 | null = null;
+  // Lowest visible ankle/toe height above the frame bottom, same meters — the
+  // contact signal the ground solve consumes (see retargetPoses).
+  let footLow: number | null = null;
   if (torsoVisible) {
     const hipMidImg = midImg(image[LEFT_HIP], image[RIGHT_HIP]);
     const shoMidImg = midImg(image[LEFT_SHOULDER], image[RIGHT_SHOULDER]);
@@ -376,10 +405,15 @@ export function retargetFrame(frame: PoseFrame, info: RetargetInfo, prevMirror: 
       const x = (hipMidImg.x * info.width - info.width / 2) * mPerPx * (mirror ? -1 : 1);
       const y = (info.height - hipMidImg.y * info.height) * mPerPx;
       hips = new Vector3(x, y, 0);
+      const lows: number[] = [];
+      for (const i of [LEFT_ANKLE, LEFT_TOE, RIGHT_ANKLE, RIGHT_TOE]) {
+        if (vis(i) >= VIS_MIN) lows.push((info.height - image[i].y * info.height) * mPerPx);
+      }
+      footLow = lows.length > 0 ? Math.min(...lows) : null;
     }
   }
 
-  return { rot, hips, mirror };
+  return { rot, hips, footLow, mirror };
 }
 
 function toCanonical(l: MocapLandmark, mirror: boolean): Vector3 {
@@ -399,6 +433,15 @@ function median(values: number[]): number {
   const s = [...values].sort((a, b) => a - b);
   const mid = s.length >> 1;
   return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
+}
+
+function percentile(values: number[], p: number): number {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const idx = Math.min(s.length - 1, Math.max(0, (s.length - 1) * p));
+  const lo = Math.floor(idx);
+  const frac = idx - lo;
+  return lo + 1 < s.length ? s[lo] * (1 - frac) + s[lo + 1] * frac : s[lo];
 }
 
 // --- Track post-processing ---
