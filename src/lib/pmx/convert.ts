@@ -257,11 +257,44 @@ function findBone(skel: SkeletonNames, candidates: string[]): number {
   return -1;
 }
 
+function isDescendantOf(node: number, ancestor: number, parents: number[]): boolean {
+  let current = node;
+  for (let guard = 0; current >= 0 && current < parents.length && guard <= parents.length; guard++) {
+    if (current === ancestor) return true;
+    current = parents[current];
+  }
+  return false;
+}
+
 function mapHumanoid(bones: PmxBone[], skel: SkeletonNames): Map<string, number> {
   const mapped = new Map<string, number>();
   for (const [vrmName, candidates] of Object.entries(humanoidCandidates())) {
     const index = findBone(skel, candidates);
     if (index >= 0) mapped.set(vrmName, index);
+  }
+  // VRMA drives the hips node's position, and three-vrm only propagates that
+  // translation to raw descendants. MMD's 下半身 is usually a sibling of
+  // 上半身 (both children of 腰), so lift hips to the nearest ancestor shared
+  // with the spine and legs; otherwise the upper body ignores root motion.
+  const hips = mapped.get('hips');
+  const spine = mapped.get('spine');
+  const legs = ['leftUpperLeg', 'rightUpperLeg']
+    .map((name) => mapped.get(name))
+    .filter((index): index is number => index !== undefined);
+  if (hips !== undefined && spine !== undefined && legs.length > 0) {
+    let candidate = hips;
+    for (let guard = 0; guard <= skel.parents.length; guard++) {
+      if (
+        isDescendantOf(spine, candidate, skel.parents) &&
+        legs.every((leg) => isDescendantOf(leg, candidate, skel.parents))
+      ) {
+        break;
+      }
+      const parent = skel.parents[candidate];
+      if (parent < 0 || parent >= skel.parents.length) break;
+      candidate = parent;
+    }
+    mapped.set('hips', candidate);
   }
   const missing = REQUIRED_HUMANOID.filter((name) => !mapped.has(name));
   if (missing.length > 0) {
