@@ -188,6 +188,11 @@ function aiChatProxy(): Plugin {
 export default defineConfig({
   plugins: [react(), listAssets(), aiChatProxy(), aiBridge()],
   publicDir: 'assets',
+  // sculta-3d ships a browser/edge entry plus its own .wasm asset; keep it out
+  // of dep pre-bundling so the `?url` wasm import resolves as a plain asset.
+  optimizeDeps: {
+    exclude: ['sculta-3d'],
+  },
   server: {
     port: 5173,
   },

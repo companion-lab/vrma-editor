@@ -119,7 +119,7 @@ function isLikelyLocal(baseUrl: string): boolean {
  */
 export async function chatCompletion(
   messages: WireMessage[],
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; tools?: boolean } = {},
 ): Promise<ChatChoiceMessage> {
   const s = loadSettings();
   if (!s.baseUrl) throw new Error('No AI endpoint configured — open the AI settings (gear icon).');
@@ -133,9 +133,9 @@ export async function chatCompletion(
   const body = JSON.stringify({
     model: s.model,
     messages,
-    tools: OPENAI_TOOLS,
-    tool_choice: 'auto',
     temperature: 0.4,
+    // Callers that want plain text back (e.g. code generation) pass tools:false.
+    ...(opts.tools === false ? {} : { tools: OPENAI_TOOLS, tool_choice: 'auto' }),
   });
 
   // Remote providers block browser CORS calls, so relay through the

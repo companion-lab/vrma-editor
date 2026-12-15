@@ -2363,3 +2363,184 @@ input[type='range']::-moz-range-thumb {
 .painter-foot {
   font-size: 11px;
 }
+
+/* --- AI 3D generation (sculta) --- */
+.gen-panel {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 10px 12px;
+  overflow: auto;
+  min-height: 0;
+}
+
+.gen-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.gen-head .title-btn {
+  margin-left: auto;
+}
+
+.gen-hint {
+  font-size: 11px;
+  color: var(--warn);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  background: var(--panel-2);
+}
+
+.gen-prompt,
+.gen-code,
+.gen-name {
+  width: 100%;
+  box-sizing: border-box;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+  resize: vertical;
+}
+
+.gen-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.gen-prompt:focus,
+.gen-code:focus,
+.gen-name:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.gen-primary {
+  background: var(--accent);
+  color: var(--on-accent);
+  border: none;
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gen-primary:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.gen-error {
+  font-size: 11px;
+  color: var(--danger);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.gen-preview {
+  display: flex;
+  justify-content: center;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--viewport-bg);
+}
+
+.gen-preview img {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+}
+
+.gen-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.gen-small {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 3px 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.gen-small:hover {
+  background: var(--btn-hover);
+  border-color: var(--btn-hover-border);
+}
+
+.gen-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.gen-actions button {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.gen-actions button:hover {
+  background: var(--btn-hover);
+  border-color: var(--btn-hover-border);
+}
+
+.gen-objects {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-top: 1px solid var(--row-sep);
+  padding-top: 8px;
+}
+
+.gen-object {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.gen-object-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.gen-bone {
+  max-width: 92px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  font-size: 10px;
+  padding: 2px;
+}
