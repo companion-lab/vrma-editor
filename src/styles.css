@@ -1095,6 +1095,11 @@ input[type='range']::-moz-range-thumb {
   white-space: nowrap;
 }
 
+.dropdown-hint {
+  color: var(--text-dim, color-mix(in srgb, var(--text) 55%, transparent));
+  font-size: 10px;
+}
+
 .dropdown-sep {
   height: 1px;
   background: var(--border);

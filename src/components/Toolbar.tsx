@@ -25,6 +25,7 @@ import { parseVRMA } from '../lib/vrma/parse';
 import type { VrmaData } from '../lib/vrma/parse';
 import { buildVRMA } from '../lib/vrma/build';
 import { exportEditedModel } from '../lib/vrmedit/exportModel';
+import { importPmxFiles, importPmxFromUrl, type PmxImportResult } from '../lib/pmx/import';
 
 export function Toolbar() {
   const modelName = useEditor((s) => s.modelName);
@@ -39,6 +40,7 @@ export function Toolbar() {
   const theme = useEditor((s) => s.theme);
   const editCount = useEditor((s) => countModelEdits(s.modelEdits));
   const modelInputRef = useRef<HTMLInputElement>(null);
+  const modelDirInputRef = useRef<HTMLInputElement>(null);
   const vrmaInputRef = useRef<HTMLInputElement>(null);
   const videoInputRef = useRef<HTMLInputElement>(null);
   const [exporting, setExporting] = useState(false);
@@ -58,6 +60,15 @@ export function Toolbar() {
     useEditor.getState().fetchModelLibrary();
   }, []);
 
+  // Directory selection is non-standard JSX, so set it imperatively. Picking a
+  // folder brings the .pmx AND its texture tree in one go (webkitRelativePath).
+  useEffect(() => {
+    const input = modelDirInputRef.current;
+    if (!input) return;
+    input.setAttribute('webkitdirectory', '');
+    input.setAttribute('directory', '');
+  }, []);
+
   // Close the models dropdown on outside click.
   useEffect(() => {
     if (!modelsOpen) return;
@@ -68,11 +79,68 @@ export function Toolbar() {
     return () => window.removeEventListener('mousedown', onDown);
   }, [modelsOpen]);
 
-  const openModel = async (file: File) => {
+  const isPmxName = (name: string) => /\.pmx$/i.test(name);
+
+  // PMX is not a VRM/glTF container, so it goes through the converter first and
+  // the resulting VRM bytes are loaded like any other model (blob URL).
+  const openConvertedModel = (result: PmxImportResult, sourceName: string) => {
+    const st = useEditor.getState();
+    const url = URL.createObjectURL(new Blob([result.buffer], { type: 'model/gltf-binary' }));
+    if (st.modelUrl?.startsWith('blob:')) URL.revokeObjectURL(st.modelUrl);
+    st.setModelUrl(url, result.name);
+    const missing = result.missingTextures;
+    if (missing.length > 0) {
+      console.warn('PMX textures not embedded:', missing);
+      const shown = missing.slice(0, 3).join(', ');
+      const more = missing.length > 3 ? ` and ${missing.length - 3} more` : '';
+      st.setStatus(
+        'info',
+        `Converted ${sourceName} → ${result.name}, but ${missing.length} texture(s) were not found or could not be decoded (${shown}${more}). ` +
+          'Use "Open folder…" or select the .pmx together with its texture files.',
+      );
+    } else {
+      st.setStatus(
+        'ok',
+        `Converted ${sourceName} → ${result.name} (${result.texturesFound}/${result.texturesReferenced} textures embedded)`,
+      );
+    }
+  };
+
+  const openModel = async (files: FileList | File[]) => {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    if (list.some((file) => isPmxName(file.name))) {
+      const st = useEditor.getState();
+      const pmx = list.find((file) => isPmxName(file.name))!;
+      st.setStatus('info', `Converting ${pmx.name} (PMX → VRM)…`);
+      try {
+        openConvertedModel(await importPmxFiles(list), pmx.name);
+      } catch (err) {
+        console.error(err);
+        st.setStatus('error', `PMX conversion failed: ${(err as Error).message}`);
+      }
+      return;
+    }
+    const file = list[0];
     const url = URL.createObjectURL(file);
     const prev = useEditor.getState().modelUrl;
     if (prev?.startsWith('blob:')) URL.revokeObjectURL(prev);
     useEditor.getState().setModelUrl(url, file.name);
+  };
+
+  const openLibraryEntry = async (name: string) => {
+    if (!isPmxName(name)) {
+      useEditor.getState().openLibraryModel(name);
+      return;
+    }
+    const st = useEditor.getState();
+    st.setStatus('info', `Converting ${name} (PMX → VRM)…`);
+    try {
+      openConvertedModel(await importPmxFromUrl(`/models/${name}`, name), name);
+    } catch (err) {
+      console.error(err);
+      st.setStatus('error', `PMX conversion failed: ${(err as Error).message}`);
+    }
   };
 
   const openMotionVideo = (file: File) => {
@@ -165,10 +233,11 @@ export function Toolbar() {
       const blob = new Blob([out], { type: 'model/gltf-binary' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `${st.modelName.replace(/\.(vrm|glb|gltf)$/i, '')}-edited.vrm`;
+      const suffix = countModelEdits(cur.modelEdits) > 0 ? '-edited' : '';
+      a.download = `${st.modelName.replace(/\.(vrm|glb|gltf)$/i, '')}${suffix}.vrm`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-      st.setStatus('ok', `Saved edited model (${(out.byteLength / 1024 / 1024).toFixed(1)} MB)`);
+      st.setStatus('ok', `Saved model (${(out.byteLength / 1024 / 1024).toFixed(1)} MB)`);
     } catch (err) {
       console.error(err);
       st.setStatus('error', `Save model failed: ${(err as Error).message}`);
@@ -205,7 +274,7 @@ export function Toolbar() {
                 title={m.name}
                 onClick={() => {
                   setModelsOpen(false);
-                  if (m.url !== modelUrl) useEditor.getState().openLibraryModel(m.name);
+                  if (m.url !== modelUrl) void openLibraryEntry(m.name);
                 }}
               >
                 <span className="dropdown-item-name">{m.name}</span>
@@ -222,15 +291,38 @@ export function Toolbar() {
             >
               <FolderOpen size={13} /> Open file…
             </button>
+            <button
+              className="dropdown-item"
+              onClick={() => {
+                setModelsOpen(false);
+                modelDirInputRef.current?.click();
+              }}
+            >
+              <FolderSearch size={13} /> Open folder… <span className="dropdown-hint">(PMX + textures)</span>
+            </button>
           </div>
         )}
       </div>
       <input
         ref={modelInputRef}
         type="file"
-        accept=".vrm,.glb,.gltf"
+        accept=".vrm,.glb,.gltf,.pmx,.png,.jpg,.jpeg,.tga,.bmp,.dds,.sph,.spa"
+        multiple
         hidden
-        onChange={(e) => e.target.files?.[0] && openModel(e.target.files[0])}
+        onChange={(e) => {
+          if (e.target.files?.length) void openModel(e.target.files);
+          e.target.value = '';
+        }}
+      />
+      <input
+        ref={modelDirInputRef}
+        type="file"
+        multiple
+        hidden
+        onChange={(e) => {
+          if (e.target.files?.length) void openModel(e.target.files);
+          e.target.value = '';
+        }}
       />
       <span className="model-name" title={modelName}>
         {currentLibraryName ?? modelName}
@@ -309,10 +401,10 @@ export function Toolbar() {
       <button
         className={`btn ${editCount > 0 ? 'accent' : ''}`}
         onClick={saveModel}
-        disabled={saving || !modelUrl || editCount === 0}
+        disabled={saving || !modelUrl}
         title={
           editCount === 0
-            ? 'No model edits yet — edit the model in the Model tab'
+            ? 'Download the model as .vrm (no edits applied)'
             : 'Download the model with your edits baked in (.vrm)'
         }
       >
