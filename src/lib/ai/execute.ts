@@ -24,6 +24,8 @@ import {
 import { applyAssetVisibilityAll, collectParts, collectWholeMeshes } from '../vrmedit/parts';
 import { PROPORTION_MAX, PROPORTION_MIN } from '../vrmedit/proportions';
 import { getDonor, loadDonor, WEARABLE_CATEGORIES, type DonorSource } from '../wardrobe/sources';
+import { runSculta } from '../sculta/client';
+import { addGeneratedObject } from '../sculta/objects';
 import { BONE_ORDER, BONE_PARENTS } from '../humanoid';
 import { getViewport } from './sceneRef';
 
@@ -924,10 +926,53 @@ function toolScreenshot() {
   }
 }
 
+/**
+ * Evaluate a Sculta-Pipe script with the WASM engine, then preview / add the
+ * result to the scene / load it as the current model. Returns the PNG preview
+ * under `dataUrl` so the agent loop shows it inline like a screenshot.
+ */
+async function toolScultaEval(args: { code?: unknown; action?: unknown; name?: unknown }) {
+  const code = typeof args.code === 'string' ? args.code.trim() : '';
+  if (!code) throw new ToolError('code is required (a Sculta-Pipe script)');
+  const action = args.action === 'add_object' || args.action === 'set_model' ? args.action : 'preview';
+  const name = typeof args.name === 'string' && args.name.trim() ? args.name.trim() : 'Generated object';
+
+  const result = await runSculta(code);
+
+  if (action === 'add_object') {
+    const entry = await addGeneratedObject(result.glb, name, code);
+    useEditor.getState().setStatus('ok', `Added "${entry.name}" to the scene`);
+    return {
+      action,
+      added: entry.name,
+      id: entry.id,
+      parts: result.parts,
+      dataUrl: result.preview,
+      text: result.text,
+    };
+  }
+
+  if (action === 'set_model') {
+    const st = useEditor.getState();
+    const url = URL.createObjectURL(new Blob([new Uint8Array(result.glb)], { type: 'model/gltf-binary' }));
+    if (st.modelUrl?.startsWith('blob:')) URL.revokeObjectURL(st.modelUrl);
+    st.setModelUrl(url, `${name}.glb`);
+    return {
+      action,
+      loaded: `${name}.glb`,
+      note: 'Plain glTF model without a VRM humanoid rig.',
+      parts: result.parts,
+      dataUrl: result.preview,
+      text: result.text,
+    };
+  }
+
+  return { action, parts: result.parts, dataUrl: result.preview, text: result.text };
+}
+
 // --- Dispatcher ---
 
 type ToolImpl = (args: Record<string, unknown>) => unknown | Promise<unknown>;
-
 const IMPLS: Record<string, ToolImpl> = {
   get_state: () => toolGetState(),
   list_bones: () => toolListBones(),
@@ -968,6 +1013,7 @@ const IMPLS: Record<string, ToolImpl> = {
   export_animation: () => toolExportAnimation(),
   save_model: () => toolSaveModel(),
   screenshot: () => toolScreenshot(),
+  sculta_eval: (a) => toolScultaEval(a as never),
 };
 
 export interface ToolResult {

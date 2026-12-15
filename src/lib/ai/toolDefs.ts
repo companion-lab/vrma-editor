@@ -342,6 +342,20 @@ const screenshot = obj(
   {},
 );
 
+const scultaEval = obj(
+  `Create 3D geometry locally by evaluating a Sculta-Pipe CSG script (WASM engine, no network). Use it for props, accessories, or a whole static model. Every named part becomes a glTF node. Primitives: box(sx,sy,sz), cyl(r,h), cone(r0,r1,h), pipe(r_out,r_in,h), sphere(r), icosphere(r), torus(R,r), gear(...), text3d("TEXT", height=, depth=). Ops (pipe: mesh | op(...)): add(b), cut(b), intersect(b), bevel(vertical|top_rim|bottom_rim|all, w), shell(t), inset(faces, amt), subsurf(levels=), mirror(x|y|z), pattern_linear(n, step), move(x,y,z), rot(rx,ry,rz), scale(sx,sy,sz), decimate(ratio), mat("name", color=(r,g,b), metallic=, roughness=). Placement kwargs: at=(x,y,z), z0=Z, rot=(rx,ry,rz). units("mm") changes the model unit (default metres; the GLB is scaled to metres). Example: 'crate = box(0.4,0.3,0.4) | bevel(vertical, 0.02) | mat("wood", color=(0.5,0.35,0.2))'. Evaluation is strict: the script must stay watertight/manifold or it fails with an explanatory error. action: preview (default) only renders, add_object also adds it to the scene, set_model loads it as the current model (plain glTF, replaces the loaded model). Returns a PNG preview.`,
+  {
+    code: { type: 'string', description: 'Sculta-Pipe script. Assign parts to names, e.g. `lamp = box(...) | ...`.' },
+    action: {
+      type: 'string',
+      enum: ['preview', 'add_object', 'set_model'],
+      description: 'What to do with the result. Default: preview.',
+    },
+    name: { type: 'string', description: 'Object/model name for add_object or set_model.' },
+  },
+  ['code'],
+);
+
 // --- Catalog ---
 
 function named(def: ReturnType<typeof obj>, name: string): ToolDef {
@@ -388,6 +402,7 @@ export const TOOL_DEFS: ToolDef[] = [
   named(exportAnimation, 'export_animation'),
   named(saveModel, 'save_model'),
   named(screenshot, 'screenshot'),
+  named(scultaEval, 'sculta_eval'),
 ];
 
 // Static context for prompts/docs: canonical bone hierarchy.

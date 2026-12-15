@@ -14,6 +14,7 @@ import { applyAllEdits, applyHipsLift, collapseOutlineMaterialGroups, collectMat
 import { paintModeActive, disposeAllPaintSessions } from '../lib/vrmedit/paint';
 import { registerPartAssociations } from '../lib/vrmedit/parts';
 import { updateWornParts, captureTargetRestWorlds, wardrobeGroup } from '../lib/wardrobe/wear';
+import { generatedGroup } from '../lib/sculta/objects';
 import { registerViewport } from '../lib/ai/sceneRef';
 
 export function Viewport() {
@@ -87,6 +88,8 @@ export function Viewport() {
     // Worn wardrobe donor scenes live here, next to (not under) vrmRoot so a
     // model reload doesn't discard them.
     scene.add(wardrobeGroup());
+    // AI-generated props live here too (sculta objects, optionally bone-attached).
+    scene.add(generatedGroup());
 
     const overlay = new SkeletonOverlay();
     overlay.setVisible(useEditor.getState().showSkeleton);
@@ -307,6 +310,7 @@ export function Viewport() {
     if (!modelUrl) return;
     let disposed = false;
     let currentVrm: VRM | null = null;
+    let currentStatic: THREE.Object3D | null = null;
     const refs = sceneRef.current;
 
     useEditor.getState().setModelLoading(true);
@@ -321,8 +325,20 @@ export function Viewport() {
       if (disposed || !refs) return;
       const vrm = gltf.userData.vrm as VRM | undefined;
       if (!vrm) {
-        useEditor.getState().setModelLoading(false);
-        useEditor.getState().setStatus('error', 'Not a VRM file (no humanoid found)');
+        // Plain glTF (e.g. an AI-generated sculta model): display it statically.
+        // Everything rig-dependent (pose, bones, animation) simply stays empty.
+        currentStatic = gltf.scene;
+        refs.vrmRoot.clear();
+        refs.vrmRoot.add(gltf.scene);
+        const bbox = new THREE.Box3().setFromObject(gltf.scene);
+        const height = Math.max(bbox.max.y - bbox.min.y, 0.5);
+        const center = bbox.getCenter(new THREE.Vector3());
+        refs.orbit.target.set(0, center.y, 0);
+        refs.camera.position.set(0.35, center.y + height * 0.18, height * 2.15);
+        refs.orbit.update();
+        const st = useEditor.getState();
+        st.setVrm(null, new THREE.Vector3(), 0, st.modelName);
+        st.setStatus('info', `Loaded ${st.modelName} as a static model (no VRM humanoid rig)`);
         return;
       }
       currentVrm = vrm;
@@ -472,6 +488,8 @@ export function Viewport() {
       disposed = true;
       if (currentVrm) {
         VRMUtils.deepDispose(currentVrm.scene);
+      } else if (currentStatic) {
+        VRMUtils.deepDispose(currentStatic);
       }
       refs?.vrmRoot.clear();
     };

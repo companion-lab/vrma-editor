@@ -223,6 +223,7 @@ import { paintSessionRedo, paintSessionUndo } from './lib/vrmedit/paint';
 import { applyAssetVisibilityAll, type PartCategory, type PartId } from './lib/vrmedit/parts';
 import { computeReplaced, detachAllWorn, syncWorn, type WornRef } from './lib/wardrobe/wear';
 import { AUTO_REPLACE_CATEGORIES } from './lib/wardrobe/sources';
+import { detachGeneratedFromBones } from './lib/sculta/objects';
 import { bakeGroundFeet } from './lib/ground';
 
 /** syncWorn + a status hint when a worn donor isn't loaded this session (its
@@ -447,7 +448,7 @@ interface EditorState {
   } | null;
   /** Expression weights already baked into the loaded file's rest pose. */
   modelBakedExpressions: Record<string, number>;
-  rightTab: 'pose' | 'motion' | 'model' | 'ai';
+  rightTab: 'pose' | 'motion' | 'model' | 'ai' | 'generate';
 
   // animation
   animName: string;
@@ -525,7 +526,7 @@ interface EditorState {
   ) => void;
   setModelBakedExpressions: (baked: Record<string, number>) => void;
   clearModelEdits: () => void;
-  setRightTab: (tab: 'pose' | 'motion' | 'model' | 'ai') => void;
+  setRightTab: (tab: 'pose' | 'motion' | 'model' | 'ai' | 'generate') => void;
   setMaterialEdit: (matName: string, patch: MaterialEdit) => void;
   resetMaterialEdit: (matName: string) => void;
   setMeshHidden: (meshName: string, hidden: boolean) => void;
@@ -841,6 +842,7 @@ export const useEditor = create<EditorState>()((set, get) => ({
     // would be wrong). Worn donor scenes detach with it.
     lastPush = null;
     detachAllWorn();
+    detachGeneratedFromBones();
     set({
       modelUrl: url,
       modelName: name,

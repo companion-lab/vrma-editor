@@ -8,6 +8,7 @@ import { prettyBoneName } from '../lib/humanoid';
 import { applyExpressionWeight, expressionNames } from '../lib/vrmedit/live';
 import { ModelPanel } from './ModelPanel';
 import { AIPanel } from './AIPanel';
+import { GeneratePanel } from './GeneratePanel';
 import { MotionPanel } from './MotionPanel';
 import { EaseCurve } from './EaseCurve';
 import { PanelResizeHandle } from './PanelResize';
@@ -523,6 +524,13 @@ export function Inspector() {
         >
           AI
         </button>
+        <button
+          className={tab === 'generate' ? 'active' : ''}
+          title="Generate 3D objects with AI (sculta)"
+          onClick={() => useEditor.getState().setRightTab('generate')}
+        >
+          3D
+        </button>
         <span className="panel-tabs-spacer" />
         <button
           className="title-btn"
@@ -538,6 +546,8 @@ export function Inspector() {
         <MotionPanel />
       ) : tab === 'model' ? (
         <ModelPanel />
+      ) : tab === 'generate' ? (
+        <GeneratePanel />
       ) : (
         <AIPanel />
       )}
