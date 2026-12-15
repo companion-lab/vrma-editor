@@ -29,6 +29,16 @@ import {
 const DEFAULT_SCALE = 0.08;
 
 /** A texture referenced by the PMX, already re-encoded to PNG by the caller. */
+/** Color profile of a toon ramp (the 1D gradient MMD shades with). */
+export interface PmxTextureRamp {
+  /** Average color at the dark end of the ramp. */
+  dark: [number, number, number];
+  /** Average color at the light end of the ramp. */
+  light: [number, number, number];
+  /** How sharp the dark→light transition is (1 = hard step, 0 = gradient). */
+  toony: number;
+}
+
 export interface PmxTexture {
   png: Uint8Array;
   /** True when the image has non-opaque pixels (used to pick an alpha mode). */
@@ -37,6 +47,11 @@ export interface PmxTexture {
    *  a hard cutout. Such materials need blended transparency; cutouts render
    *  better with alpha test (no sorting artifacts). */
   softAlpha?: boolean;
+  /** Fraction of the image that is fully opaque (0..1). Blended materials on
+   *  mostly-opaque textures should keep writing depth. */
+  opaqueFraction?: number;
+  /** Toon-ramp profile, when the image looks like a ramp. */
+  ramp?: PmxTextureRamp;
 }
 
 export interface ConvertOptions {
@@ -565,8 +580,14 @@ function clamp01(v: number): number {
   return Math.min(1, Math.max(0, v));
 }
 
-function clamp3(v: Vec3): Vec3 {
-  return [clamp01(v[0]), clamp01(v[1]), clamp01(v[2])];
+/** PMX stores colors as display (sRGB) values; glTF color factors are linear. */
+function srgbToLinear(c: number): number {
+  const v = clamp01(c);
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+function srgb3(v: Vec3): Vec3 {
+  return [srgbToLinear(v[0]), srgbToLinear(v[1]), srgbToLinear(v[2])];
 }
 
 function normalizeTexturePath(path: string): string {
@@ -789,27 +810,71 @@ export function convertPmxToVrm(input: ArrayBuffer | Uint8Array, options: Conver
     if (pmxIndex < 0 || pmxIndex >= pmx.textures.length) return false;
     return findTexture(options.textures, pmx.textures[pmxIndex])?.softAlpha === true;
   };
+  const textureRamp = (pmxIndex: number): PmxTextureRamp | undefined => {
+    if (pmxIndex < 0 || pmxIndex >= pmx.textures.length) return undefined;
+    return findTexture(options.textures, pmx.textures[pmxIndex])?.ramp;
+  };
+  const textureOpaqueFraction = (pmxIndex: number): number | undefined => {
+    if (pmxIndex < 0 || pmxIndex >= pmx.textures.length) return undefined;
+    return findTexture(options.textures, pmx.textures[pmxIndex])?.opaqueFraction;
+  };
 
   // --- 7. Materials (MToon) ---
   const mtoonMaterials: any[] = [];
   for (const material of pmx.materials) {
     const baseTexture = gltfTextureFor(material.textureIndex);
-    const toonTexture = material.toonFlag === 0 ? gltfTextureFor(material.toonIndex) : undefined;
     const sphereTexture = gltfTextureFor(material.sphereTextureIndex);
     const hasEdge = (material.flags & 0x10) !== 0;
     const alphaBlend = material.diffuse[3] < 0.999 || textureIsSoft(material.textureIndex);
     const alphaMask = !alphaBlend && textureHasAlpha(material.textureIndex);
 
+    // MMD shades with a 1D toon ramp indexed by the light term. MToon cannot
+    // index a texture by lighting, so use the ramp's dark color as the shade
+    // color (the ambient is the floor) and its sharpness as the toony factor.
+    // Feeding the ramp to shadeMultiplyTexture would sample it at the mesh UVs
+    // instead, tinting the model with an unrelated part of the gradient.
+    // toonFlag 1 means toonIndex is one of MMD's built-in shared toon ramps,
+    // not an entry in this file's texture list.
+    const ramp =
+      material.toonFlag === 0 && material.toonIndex >= 0
+        ? textureRamp(material.toonIndex)
+        : undefined;
+    // Without a ramp MMD uses its default (near-white) toon, so the diffuse
+    // color is what the ramp would have contributed.
+    const rampDark = ramp?.dark ?? [
+      clamp01(material.diffuse[0]),
+      clamp01(material.diffuse[1]),
+      clamp01(material.diffuse[2]),
+    ];
+    const shadeColor: Vec3 = [
+      material.ambient[0] + rampDark[0] * (1 - material.ambient[0]),
+      material.ambient[1] + rampDark[1] * (1 - material.ambient[1]),
+      material.ambient[2] + rampDark[2] * (1 - material.ambient[2]),
+    ];
+
     const mtoon: Record<string, any> = {
       specVersion: '1.0',
-      shadeColorFactor: clamp3(material.ambient),
+      shadeColorFactor: srgb3(shadeColor),
+      ...(ramp ? { shadingToonyFactor: ramp.toony } : {}),
       outlineWidthMode: hasEdge ? 'worldCoordinates' : 'none',
     };
+    // The shade color is not multiplied by the base texture on its own: MToon
+    // only samples shadeMultiplyTexture. Without it the shaded side renders as
+    // a flat color, so point it at the same texture the lit side uses (what
+    // MMD's toon shading multiplies too).
+    if (baseTexture !== undefined) mtoon.shadeMultiplyTexture = { index: baseTexture };
+    // A blended material whose texture is mostly opaque (a sheer overlay on a
+    // solid garment) looks see-through and unstable without depth writes: the
+    // lining behind it wins the sort depending on the camera. Writing depth
+    // keeps the garment on top while its soft edges still blend.
+    const opaqueFraction = textureOpaqueFraction(material.textureIndex);
+    if (alphaBlend && opaqueFraction !== undefined && opaqueFraction >= 0.5) {
+      mtoon.transparentWithZWrite = true;
+    }
     if (hasEdge) {
       mtoon.outlineWidthFactor = Math.max(0.0001, material.edgeSize * 0.002);
-      mtoon.outlineColorFactor = [clamp01(material.edgeColor[0]), clamp01(material.edgeColor[1]), clamp01(material.edgeColor[2])];
+      mtoon.outlineColorFactor = srgb3([material.edgeColor[0], material.edgeColor[1], material.edgeColor[2]]);
     }
-    if (toonTexture !== undefined) mtoon.shadeMultiplyTexture = { index: toonTexture };
     if (sphereTexture !== undefined && material.sphereMode !== 0) {
       mtoon.matcapTexture = { index: sphereTexture };
       mtoon.matcapFactor = [1, 1, 1];
@@ -822,9 +887,9 @@ export function convertPmxToVrm(input: ArrayBuffer | Uint8Array, options: Conver
       ...(alphaMask ? { alphaCutoff: 0.5 } : {}),
       pbrMetallicRoughness: {
         baseColorFactor: [
-          clamp01(material.diffuse[0]),
-          clamp01(material.diffuse[1]),
-          clamp01(material.diffuse[2]),
+          srgbToLinear(material.diffuse[0]),
+          srgbToLinear(material.diffuse[1]),
+          srgbToLinear(material.diffuse[2]),
           clamp01(material.diffuse[3]),
         ],
         metallicFactor: 0,

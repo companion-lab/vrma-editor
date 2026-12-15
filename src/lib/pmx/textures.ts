@@ -6,7 +6,7 @@
 // common formats to RGBA and re-encodes them as PNG for embedding in the VRM.
 // It needs a DOM (canvas), so it is only imported by UI code.
 
-import type { PmxTexture } from './convert';
+import type { PmxTexture, PmxTextureRamp } from './convert';
 
 interface RgbaImage {
   width: number;
@@ -48,19 +48,74 @@ async function encodePng(image: RgbaImage): Promise<Uint8Array | null> {
  *  transparent at all, and whether that transparency is a soft gradient
  *  (needs blending) or a hard cutout (alpha test renders it without the
  *  sorting artifacts of blended, double-sided geometry). */
-function alphaStats(image: RgbaImage): { hasAlpha: boolean; softAlpha: boolean } {
+function alphaStats(image: RgbaImage): {
+  hasAlpha: boolean;
+  softAlpha: boolean;
+  opaqueFraction: number;
+} {
   let nonOpaque = 0;
   let intermediate = 0;
+  let opaque = 0;
+  const pixels = image.data.length / 4;
   for (let i = 3; i < image.data.length; i += 4) {
     const alpha = image.data[i];
-    if (alpha >= 255) continue;
+    if (alpha >= 250) {
+      opaque++;
+      continue;
+    }
     nonOpaque++;
     if (alpha > 8 && alpha < 247) intermediate++;
   }
   return {
     hasAlpha: nonOpaque > 0,
     softAlpha: nonOpaque > 0 && intermediate / nonOpaque >= 0.75,
+    opaqueFraction: pixels > 0 ? opaque / pixels : 1,
   };
+}
+
+const luminance = (r: number, g: number, b: number) => 0.2126 * r + 0.7152 * g + 0.0722 * b;
+
+/**
+ * Profile the middle row of an image as if it were a toon ramp: the colors at
+ * both ends and how sharply it steps between them. MMD toon textures are 1D
+ * gradients indexed by the light term, so MToon (which cannot index a texture
+ * by lighting) approximates them with a shade color plus a toony factor.
+ * Regular color textures produce values that are simply never used.
+ */
+function rampStats(image: RgbaImage): PmxTextureRamp | undefined {
+  const { width, height, data } = image;
+  if (width < 2 || height < 1) return undefined;
+  const row = Math.floor(height / 2);
+  const sample = (x: number): [number, number, number] => {
+    const i = (row * width + x) * 4;
+    return [data[i] / 255, data[i + 1] / 255, data[i + 2] / 255];
+  };
+  const average = (from: number, to: number): [number, number, number] => {
+    const sum = [0, 0, 0];
+    const count = Math.max(1, to - from);
+    for (let x = from; x < to; x++) {
+      const c = sample(x);
+      sum[0] += c[0];
+      sum[1] += c[1];
+      sum[2] += c[2];
+    }
+    return [sum[0] / count, sum[1] / count, sum[2] / count];
+  };
+  const span = Math.max(1, Math.round(width * 0.08));
+  const dark = average(0, span);
+  const light = average(width - span, width);
+  const darkLum = luminance(...dark);
+  const lightLum = luminance(...light);
+  let toony = 0.9;
+  if (Math.abs(lightLum - darkLum) > 0.05) {
+    let transition = 0;
+    for (let x = 0; x < width; x++) {
+      const t = (luminance(...sample(x)) - darkLum) / (lightLum - darkLum);
+      if (t > 0.15 && t < 0.85) transition++;
+    }
+    toony = Math.min(1, Math.max(0.1, 1 - transition / width));
+  }
+  return { dark, light, toony };
 }
 
 // ---------------------------------------------------------------------------
@@ -443,7 +498,7 @@ export async function decodeTextureToPng(
   if (!image) return null;
   const png = await encodePng(image);
   if (!png) return null;
-  return { png, ...alphaStats(image) };
+  return { png, ...alphaStats(image), ramp: rampStats(image) };
 }
 
 export async function decodeTextureFile(file: File): Promise<PmxTexture | null> {
