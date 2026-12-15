@@ -233,10 +233,11 @@ export function Toolbar() {
       const blob = new Blob([out], { type: 'model/gltf-binary' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `${st.modelName.replace(/\.(vrm|glb|gltf)$/i, '')}-edited.vrm`;
+      const suffix = countModelEdits(cur.modelEdits) > 0 ? '-edited' : '';
+      a.download = `${st.modelName.replace(/\.(vrm|glb|gltf)$/i, '')}${suffix}.vrm`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10000);
-      st.setStatus('ok', `Saved edited model (${(out.byteLength / 1024 / 1024).toFixed(1)} MB)`);
+      st.setStatus('ok', `Saved model (${(out.byteLength / 1024 / 1024).toFixed(1)} MB)`);
     } catch (err) {
       console.error(err);
       st.setStatus('error', `Save model failed: ${(err as Error).message}`);
@@ -400,10 +401,10 @@ export function Toolbar() {
       <button
         className={`btn ${editCount > 0 ? 'accent' : ''}`}
         onClick={saveModel}
-        disabled={saving || !modelUrl || editCount === 0}
+        disabled={saving || !modelUrl}
         title={
           editCount === 0
-            ? 'No model edits yet — edit the model in the Model tab'
+            ? 'Download the model as .vrm (no edits applied)'
             : 'Download the model with your edits baked in (.vrm)'
         }
       >
