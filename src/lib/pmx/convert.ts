@@ -1199,7 +1199,14 @@ interface JointSpring {
   /** Stiffness this joint implies, used to pick between several joints on
    *  the same body. */
   score: number;
+  /** True when the joint's other end is a static/kinematic body, i.e. this is
+   *  the dynamic body's anchor/suspension joint (breast -> chest). */
+  anchored?: boolean;
 }
+
+/** Rotational half-range (rad) below which a joint with no spring is treated
+ *  as a locked/fixed constraint rather than a flexible spring. */
+const LOCKED_LIMIT_EPS = 1e-4;
 
 /**
  * Per dynamic rigid body, the joint spring that drives it. Joints are the only
@@ -1214,17 +1221,42 @@ function collectJointSprings(pmx: PmxModel, scale: number): Map<number, JointSpr
     const half = [0, 1, 2].map(
       (axis) => Math.abs(joint.rotLimitMax[axis] - joint.rotLimitMin[axis]) / 2,
     );
-    const limit = Math.max(...half, 1e-3);
+    const rawLimit = Math.max(...half);
+    // A joint whose every rotational DOF is locked (zero allowed range) and
+    // which has no spring is a rigid fixed/coupling constraint. MMD soft-body
+    // rigs use whole webs of these between helper masses (e.g. 左胸_回転2 or the
+    // 固定 left-right link); the 1e-3 limit floor below must not turn their zero
+    // range into a huge fake stiffness, so skip locked constraints entirely.
+    const isLockedConstraint = rawLimit <= LOCKED_LIMIT_EPS && k <= LOCKED_LIMIT_EPS;
+    if (isLockedConstraint) continue;
+    const limit = Math.max(rawLimit, 1e-3);
+
     for (const bodyIndex of [joint.rigidBodyA, joint.rigidBodyB]) {
       if (bodyIndex < 0 || bodyIndex >= pmx.rigidBodies.length) continue;
       const body = pmx.rigidBodies[bodyIndex];
       if (body.physicsMode === 0) continue;
       if (body.boneIndex < 0 || body.boneIndex >= pmx.bones.length) continue;
+
+      // The joint's other end. A static/kinematic body marks this joint as the
+      // dynamic body's anchor/suspension (breast -> chest). Prefer that over a
+      // joint between two dynamic bodies, which in soft-body rigs is often a
+      // tight coupling between helper masses rather than the visible spring.
+      const otherIndex = bodyIndex === joint.rigidBodyA ? joint.rigidBodyB : joint.rigidBodyA;
+      const otherBody =
+        otherIndex >= 0 && otherIndex < pmx.rigidBodies.length
+          ? pmx.rigidBodies[otherIndex]
+          : undefined;
+      const anchored = otherBody?.physicsMode === 0;
+
       const lever = Math.max(len(sub(body.position, joint.position)) * scale, 0.01);
       const torque = Math.max(body.mass, 1e-4) * MMD_GRAVITY * lever;
       const score = Math.max(k, torque / Math.max(limit, 1e-3));
       const existing = out.get(bodyIndex);
-      if (!existing || score > existing.score) out.set(bodyIndex, { k, limit, lever, score });
+      const better =
+        !existing ||
+        (anchored && !existing.anchored) ||
+        (anchored === existing.anchored && score > existing.score);
+      if (better) out.set(bodyIndex, { k, limit, lever, score, anchored });
     }
   }
   return out;
@@ -1359,35 +1391,52 @@ function buildSpringBone(
         groups.push(groupIndex);
       }
     }
+    const joints: any[] = run.map((boneIndex) => {
+      const body = pmx.rigidBodies[bodyByBone.get(boneIndex)!];
+      const joint = jointSprings.get(bodyByBone.get(boneIndex)!);
+      const mass = Math.max(body.mass, 1e-4);
+      const lever = joint?.lever ?? 0.05;
+      const limit = joint?.limit ?? 0.5;
+      // Gravity torque the joint has to hold, and the spring constant that
+      // actually resists it (the joint limits add stiffness when there is no
+      // explicit spring).
+      const torque = mass * MMD_GRAVITY * lever;
+      const k = Math.max(joint?.k ?? 0, torque / Math.max(limit, 1e-3));
+      const stiffness = Math.min(
+        MAX_STIFFNESS,
+        Math.max(MIN_STIFFNESS, (k * STIFFNESS_AT_REF) / STIFFNESS_REF),
+      );
+      // Equilibrium sag angle: sin θ = torque / k, capped by the joint limit.
+      const sag = Math.min(limit, Math.atan2(torque, k));
+      return {
+        node: boneIndex,
+        hitRadius: hitRadiusOf(body, scale),
+        stiffness,
+        gravityPower: Math.min(MAX_GRAVITY, Math.max(0, Math.sin(sag) * stiffness)),
+        gravityDir: [0, -1, 0],
+        // MMD damping is the velocity retention per step, like VRM drag.
+        dragForce: Math.min(0.95, Math.max(0.05, body.linearDamping)),
+      };
+    });
+
+    // VRMC_springBone chains are segments: the loader instantiates a runtime
+    // joint only for each consecutive (node, child) pair, and the final entry is
+    // the terminal tail/end node (its own settings are ignored). A lone physics
+    // bone such as a breast would otherwise be emitted as a one-joint spring,
+    // which three-vrm turns into zero runtime joints. Append the last bone's
+    // first child — the modeled tip (左胸先 / 右胸先, the next hair bone, …) — as
+    // that tail, mirroring the `..._end` nodes in hand-authored VRM1 springs.
+    // Leaf tip bones have no child; their chain already pairs via the preceding
+    // joint, and isolated leaf accessories simply stay without a tail node.
+    const lastBone = run[run.length - 1];
+    const tailNode = children[lastBone]?.[0];
+    if (tailNode !== undefined && tailNode !== lastBone) {
+      joints.push({ node: tailNode });
+    }
+
     springs.push({
       name: `spring_${springs.length}`,
-      joints: run.map((boneIndex) => {
-        const body = pmx.rigidBodies[bodyByBone.get(boneIndex)!];
-        const joint = jointSprings.get(bodyByBone.get(boneIndex)!);
-        const mass = Math.max(body.mass, 1e-4);
-        const lever = joint?.lever ?? 0.05;
-        const limit = joint?.limit ?? 0.5;
-        // Gravity torque the joint has to hold, and the spring constant that
-        // actually resists it (the joint limits add stiffness when there is no
-        // explicit spring).
-        const torque = mass * MMD_GRAVITY * lever;
-        const k = Math.max(joint?.k ?? 0, torque / Math.max(limit, 1e-3));
-        const stiffness = Math.min(
-          MAX_STIFFNESS,
-          Math.max(MIN_STIFFNESS, (k * STIFFNESS_AT_REF) / STIFFNESS_REF),
-        );
-        // Equilibrium sag angle: sin θ = torque / k, capped by the joint limit.
-        const sag = Math.min(limit, Math.atan2(torque, k));
-        return {
-          node: boneIndex,
-          hitRadius: hitRadiusOf(body, scale),
-          stiffness,
-          gravityPower: Math.min(MAX_GRAVITY, Math.max(0, Math.sin(sag) * stiffness)),
-          gravityDir: [0, -1, 0],
-          // MMD damping is the velocity retention per step, like VRM drag.
-          dragForce: Math.min(0.95, Math.max(0.05, body.linearDamping)),
-        };
-      }),
+      joints,
       colliderGroups: groups,
     });
   };
