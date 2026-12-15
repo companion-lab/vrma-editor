@@ -44,11 +44,23 @@ async function encodePng(image: RgbaImage): Promise<Uint8Array | null> {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
-function hasAlpha(image: RgbaImage): boolean {
+/** Alpha summary used to choose the glTF alpha mode: whether the image is
+ *  transparent at all, and whether that transparency is a soft gradient
+ *  (needs blending) or a hard cutout (alpha test renders it without the
+ *  sorting artifacts of blended, double-sided geometry). */
+function alphaStats(image: RgbaImage): { hasAlpha: boolean; softAlpha: boolean } {
+  let nonOpaque = 0;
+  let intermediate = 0;
   for (let i = 3; i < image.data.length; i += 4) {
-    if (image.data[i] < 255) return true;
+    const alpha = image.data[i];
+    if (alpha >= 255) continue;
+    nonOpaque++;
+    if (alpha > 8 && alpha < 247) intermediate++;
   }
-  return false;
+  return {
+    hasAlpha: nonOpaque > 0,
+    softAlpha: nonOpaque > 0 && intermediate / nonOpaque >= 0.75,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -431,7 +443,7 @@ export async function decodeTextureToPng(
   if (!image) return null;
   const png = await encodePng(image);
   if (!png) return null;
-  return { png, hasAlpha: hasAlpha(image) };
+  return { png, ...alphaStats(image) };
 }
 
 export async function decodeTextureFile(file: File): Promise<PmxTexture | null> {

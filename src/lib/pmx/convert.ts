@@ -33,6 +33,10 @@ export interface PmxTexture {
   png: Uint8Array;
   /** True when the image has non-opaque pixels (used to pick an alpha mode). */
   hasAlpha?: boolean;
+  /** True when the non-opaque pixels are mostly semi-transparent rather than
+   *  a hard cutout. Such materials need blended transparency; cutouts render
+   *  better with alpha test (no sorting artifacts). */
+  softAlpha?: boolean;
 }
 
 export interface ConvertOptions {
@@ -249,10 +253,10 @@ function buildSkeletonNames(bones: PmxBone[]): SkeletonNames {
   return { byName, parents, children };
 }
 
-function findBone(skel: SkeletonNames, candidates: string[]): number {
+function findBone(skel: SkeletonNames, candidates: string[], used: Set<number> = new Set()): number {
   for (const candidate of candidates) {
     const index = skel.byName.get(normalizeName(candidate));
-    if (index !== undefined) return index;
+    if (index !== undefined && !used.has(index)) return index;
   }
   return -1;
 }
@@ -268,16 +272,55 @@ function isDescendantOf(node: number, ancestor: number, parents: number[]): bool
 
 function mapHumanoid(bones: PmxBone[], skel: SkeletonNames): Map<string, number> {
   const mapped = new Map<string, number>();
+  const describe = (index: number) => {
+    const bone = bones[index];
+    return `"${bone?.nameJp || bone?.nameEn || index}"`;
+  };
+  // One PMX node per humanoid bone. three-vrm's normalized rig assumes the
+  // canonical hierarchy, and writes poses back in canonical order, so a node
+  // shared by e.g. spine and chest would silently lose the spine pose.
+  const used = new Set<number>();
   for (const [vrmName, candidates] of Object.entries(humanoidCandidates())) {
-    const index = findBone(skel, candidates);
-    if (index >= 0) mapped.set(vrmName, index);
+    const index = findBone(skel, candidates, used);
+    if (index >= 0) {
+      mapped.set(vrmName, index);
+      used.add(index);
+    } else {
+      const collided = findBone(skel, candidates);
+      if (collided >= 0) {
+        console.warn(
+          `PMX humanoid mapping: dropping ${vrmName} (${describe(collided)}) because it is already mapped to another humanoid bone`,
+        );
+      }
+    }
+  }
+  // The chest chain must nest inside the spine chain; a stray accessory or
+  // physics bone with the same name would otherwise become the chest node.
+  const strictDescendant = (node: number, ancestor: number): boolean =>
+    node !== ancestor && isDescendantOf(node, ancestor, skel.parents);
+  const spine = mapped.get('spine');
+  const chest = mapped.get('chest');
+  if (chest !== undefined && (spine === undefined || !strictDescendant(chest, spine))) {
+    console.warn(
+      `PMX humanoid mapping: dropping chest (${describe(chest)}) because it is not a descendant of spine` +
+        (spine !== undefined ? ` (${describe(spine)})` : ''),
+    );
+    mapped.delete('chest');
+  }
+  const upperChest = mapped.get('upperChest');
+  const keptChest = mapped.get('chest');
+  if (upperChest !== undefined && (keptChest === undefined || !strictDescendant(upperChest, keptChest))) {
+    console.warn(
+      `PMX humanoid mapping: dropping upperChest (${describe(upperChest)}) because it is not a descendant of chest` +
+        (keptChest !== undefined ? ` (${describe(keptChest)})` : ''),
+    );
+    mapped.delete('upperChest');
   }
   // VRMA drives the hips node's position, and three-vrm only propagates that
   // translation to raw descendants. MMD's 下半身 is usually a sibling of
   // 上半身 (both children of 腰), so lift hips to the nearest ancestor shared
   // with the spine and legs; otherwise the upper body ignores root motion.
   const hips = mapped.get('hips');
-  const spine = mapped.get('spine');
   const legs = ['leftUpperLeg', 'rightUpperLeg']
     .map((name) => mapped.get(name))
     .filter((index): index is number => index !== undefined);
@@ -739,6 +782,13 @@ export function convertPmxToVrm(input: ArrayBuffer | Uint8Array, options: Conver
     if (pmxIndex < 0 || pmxIndex >= pmx.textures.length) return false;
     return findTexture(options.textures, pmx.textures[pmxIndex])?.hasAlpha === true;
   };
+  // Soft (gradient) alpha needs blending; a hard cutout is better served by
+  // alpha test, which keeps depth writes and avoids the popping of sorted,
+  // double-sided transparent surfaces.
+  const textureIsSoft = (pmxIndex: number): boolean => {
+    if (pmxIndex < 0 || pmxIndex >= pmx.textures.length) return false;
+    return findTexture(options.textures, pmx.textures[pmxIndex])?.softAlpha === true;
+  };
 
   // --- 7. Materials (MToon) ---
   const mtoonMaterials: any[] = [];
@@ -747,7 +797,8 @@ export function convertPmxToVrm(input: ArrayBuffer | Uint8Array, options: Conver
     const toonTexture = material.toonFlag === 0 ? gltfTextureFor(material.toonIndex) : undefined;
     const sphereTexture = gltfTextureFor(material.sphereTextureIndex);
     const hasEdge = (material.flags & 0x10) !== 0;
-    const alphaBlend = material.diffuse[3] < 0.999 || textureHasAlpha(material.textureIndex);
+    const alphaBlend = material.diffuse[3] < 0.999 || textureIsSoft(material.textureIndex);
+    const alphaMask = !alphaBlend && textureHasAlpha(material.textureIndex);
 
     const mtoon: Record<string, any> = {
       specVersion: '1.0',
@@ -767,7 +818,8 @@ export function convertPmxToVrm(input: ArrayBuffer | Uint8Array, options: Conver
     mtoonMaterials.push({
       name: material.nameJp || material.nameEn || `material_${mtoonMaterials.length}`,
       doubleSided: (material.flags & 0x01) !== 0,
-      alphaMode: alphaBlend ? 'BLEND' : 'OPAQUE',
+      alphaMode: alphaBlend ? 'BLEND' : alphaMask ? 'MASK' : 'OPAQUE',
+      ...(alphaMask ? { alphaCutoff: 0.5 } : {}),
       pbrMetallicRoughness: {
         baseColorFactor: [
           clamp01(material.diffuse[0]),
@@ -886,7 +938,7 @@ export function convertPmxToVrm(input: ArrayBuffer | Uint8Array, options: Conver
   const expressions = buildExpressions(pmx, vertexMorphs);
 
   // --- 11. Spring bones from rigid bodies / joints ---
-  const springBone = buildSpringBone(pmx, bonePos, scale, skel.parents);
+  const springBone = buildSpringBone(pmx, bonePosT, scale, skel.parents, corrections);
 
   // --- 12. VRM extension + meta ---
   const humanBones: Record<string, { node: number }> = {};
@@ -1028,28 +1080,97 @@ function buildExpressions(
 // Spring bones
 // ---------------------------------------------------------------------------
 
-function isAncestor(ancestor: number, node: number, parentOf: (n: number) => number): boolean {
-  let current = node;
-  for (let guard = 0; guard < 10000; guard++) {
-    if (current === ancestor) return true;
-    const parent = parentOf(current);
-    if (parent < 0) return false;
-    current = parent;
-  }
-  return false;
-}
-
+/** Collision radius of a rigid body: sphere/capsule radius, or the
+ *  circumscribed sphere of a box (VRM has no box collider). */
 function hitRadiusOf(body: PmxRigidBody, scale: number): number {
   const s = body.size;
-  const radius = body.shape === 2 ? Math.abs(s[0]) : body.shape === 1 ? Math.max(Math.abs(s[0]), Math.abs(s[1]), Math.abs(s[2])) : Math.abs(s[0]);
+  const radius =
+    body.shape === 2
+      ? Math.abs(s[0])
+      : body.shape === 1
+        ? Math.hypot(s[0], s[1], s[2]) / 2
+        : Math.abs(s[0]);
   return Math.max(0.001, radius * scale);
+}
+
+function quatFromAxisAngle(axis: Vec3, angle: number): Quat {
+  const half = angle / 2;
+  const s = Math.sin(half);
+  return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(half)];
+}
+
+/** PMX body rotation (Euler radians) applied to the capsule's local +Y axis.
+ *  MMD/Bullet compose the rotation as Rz·Ry·Rx. */
+function eulerYAxis(euler: Vec3): Vec3 {
+  const q = quatMultiply(
+    quatMultiply(
+      quatFromAxisAngle([0, 0, 1], euler[2]),
+      quatFromAxisAngle([0, 1, 0], euler[1]),
+    ),
+    quatFromAxisAngle([1, 0, 0], euler[0]),
+  );
+  return quatRotate(q, [0, 1, 0]);
+}
+
+// MMD gravity in m/s². PMX masses are not kilograms, but the value only has to
+// be consistent while comparing chains inside one model.
+const MMD_GRAVITY = 9.8;
+// Calibration against hand-authored VRM0 physics: an MMD hair joint with
+// springRot ≈ 80 feels like VRM stiffness ≈ 3.
+const STIFFNESS_REF = 80;
+const STIFFNESS_AT_REF = 3;
+const MIN_STIFFNESS = 0.05;
+const MAX_STIFFNESS = 4;
+const MAX_GRAVITY = 0.5;
+
+/** The part of a PMX joint that decides how stiff a spring joint feels. */
+interface JointSpring {
+  /** Largest rotational spring constant of the joint (MMD units). */
+  k: number;
+  /** Largest rotational half-range allowed by the joint limits (radians). */
+  limit: number;
+  /** Distance from the joint pivot to the rigid body center, in meters. */
+  lever: number;
+  /** Stiffness this joint implies, used to pick between several joints on
+   *  the same body. */
+  score: number;
+}
+
+/**
+ * Per dynamic rigid body, the joint spring that drives it. Joints are the only
+ * place where MMD stores how much a hair strand resists bending; joint limits
+ * stand in for the spring when it is zero (a tightly limited tail is stiff even
+ * though its spring constant is 0).
+ */
+function collectJointSprings(pmx: PmxModel, scale: number): Map<number, JointSpring> {
+  const out = new Map<number, JointSpring>();
+  for (const joint of pmx.joints) {
+    const k = Math.max(...joint.springRot.map(Math.abs), 0);
+    const half = [0, 1, 2].map(
+      (axis) => Math.abs(joint.rotLimitMax[axis] - joint.rotLimitMin[axis]) / 2,
+    );
+    const limit = Math.max(...half, 1e-3);
+    for (const bodyIndex of [joint.rigidBodyA, joint.rigidBodyB]) {
+      if (bodyIndex < 0 || bodyIndex >= pmx.rigidBodies.length) continue;
+      const body = pmx.rigidBodies[bodyIndex];
+      if (body.physicsMode === 0) continue;
+      if (body.boneIndex < 0 || body.boneIndex >= pmx.bones.length) continue;
+      const lever = Math.max(len(sub(body.position, joint.position)) * scale, 0.01);
+      const torque = Math.max(body.mass, 1e-4) * MMD_GRAVITY * lever;
+      const score = Math.max(k, torque / Math.max(limit, 1e-3));
+      const existing = out.get(bodyIndex);
+      if (!existing || score > existing.score) out.set(bodyIndex, { k, limit, lever, score });
+    }
+  }
+  return out;
 }
 
 function buildSpringBone(
   pmx: PmxModel,
-  bonePosOriginal: Vec3[],
+  bonePosT: Vec3[],
   scale: number,
   boneParents: number[],
+  corrections: Map<number, BoneCorrection>,
 ): Record<string, any> | null {
   const boneCount = pmx.bones.length;
   const parentOf = (n: number): number => {
@@ -1057,145 +1178,187 @@ function buildSpringBone(
     return parent >= 0 && parent < boneCount ? parent : -1;
   };
 
-  // Colliders from static rigid bodies attached to bones.
+  // Colliders from static rigid bodies attached to bones, bucketed by the
+  // MMD collision group they belong to (the group a spring collides with is
+  // decided by the PMX collision masks below).
   const colliders: any[] = [];
+  const colliderIndicesByGroup = new Map<number, number[]>();
+  const staticMaskByGroup = new Map<number, number>();
   for (const body of pmx.rigidBodies) {
     if (body.physicsMode !== 0) continue;
     if (body.boneIndex < 0 || body.boneIndex >= boneCount) continue;
-    // The collider offset is stored in the bone's local space, so measure it
-    // against the bone's ORIGINAL rest position (before T-pose baking); the
-    // T-posed skeleton then carries the collider along with the arm.
-    const nodePos = bonePosOriginal[body.boneIndex];
-    const worldPos = convertVec(body.position, scale);
-    const offset = sub(worldPos, nodePos);
+    const node = body.boneIndex;
+    const correction = corrections.get(node);
+    // Rigid-body transforms are in model space; bring the collider through the
+    // arm T-pose baking and then express it in the node's local space.
+    const center = pointThrough(correction, convertVec(body.position, scale));
+    const offset = sub(center, bonePosT[node]);
+    const axis = normalize(
+      quatRotate(correction?.rot ?? IDENTITY_QUAT, convertVec(eulerYAxis(body.rotation), 1)),
+    );
     if (body.shape === 2) {
-      // Capsule: size = (radius, height, radius), axis along local Y.
+      // Capsule: size = (radius, height, radius), centered on the body
+      // position and lying along the body's local Y axis.
+      const height = Math.abs(body.size[1]) * scale;
+      const head = sub(offset, mul(axis, height / 2));
       colliders.push({
-        node: body.boneIndex,
+        node,
         shape: {
           capsule: {
-            offset,
+            offset: head,
             radius: Math.max(0.001, Math.abs(body.size[0]) * scale),
-            tail: add(offset, [0, Math.abs(body.size[1]) * scale, 0]),
+            tail: add(head, mul(axis, height)),
           },
         },
       });
     } else {
       colliders.push({
-        node: body.boneIndex,
+        node,
         shape: { sphere: { offset, radius: hitRadiusOf(body, scale) } },
       });
     }
+    const group = body.group & 0x0f;
+    const list = colliderIndicesByGroup.get(group) ?? [];
+    list.push(colliders.length - 1);
+    colliderIndicesByGroup.set(group, list);
+    staticMaskByGroup.set(group, (staticMaskByGroup.get(group) ?? 0) | body.collisionMask);
   }
 
-  // Springs from chains of dynamic rigid bodies connected by joints.
-  const isDynamic = (i: number) => {
+  const colliderGroups: any[] = [];
+  const colliderGroupByMmdGroup = new Map<number, number>();
+  for (const [group, indices] of [...colliderIndicesByGroup.entries()].sort((a, b) => a[0] - b[0])) {
+    colliderGroupByMmdGroup.set(group, colliderGroups.length);
+    colliderGroups.push({ name: `PMX_Collider_Group_${group}`, colliders: indices });
+  }
+
+  // Springs from the bone hierarchy of bones carrying dynamic rigid bodies.
+  // Rigid-body joint graphs are only a proxy for those bones: they may branch,
+  // repeat a bone, skip bones or be missing links entirely, which used to drop
+  // whole hair strands. Walking the bones keeps every strand in root → tip
+  // order, which is what a VRM spring requires.
+  const bodyByBone = new Map<number, number>();
+  for (let i = 0; i < pmx.rigidBodies.length; i++) {
     const body = pmx.rigidBodies[i];
-    return !!body && body.physicsMode !== 0 && body.boneIndex >= 0 && body.boneIndex < boneCount;
-  };
-  const adjacency = new Map<number, number[]>();
-  const edges: [number, number][] = [];
-  const seenEdge = new Set<string>();
-  for (const joint of pmx.joints) {
-    const a = joint.rigidBodyA;
-    const b = joint.rigidBodyB;
-    if (a < 0 || b < 0 || a >= pmx.rigidBodies.length || b >= pmx.rigidBodies.length) continue;
-    if (!isDynamic(a) || !isDynamic(b) || a === b) continue;
-    const key = a < b ? `${a}:${b}` : `${b}:${a}`;
-    if (seenEdge.has(key)) continue;
-    seenEdge.add(key);
-    edges.push([a, b]);
-    const listA = adjacency.get(a) ?? [];
-    listA.push(b);
-    adjacency.set(a, listA);
-    const listB = adjacency.get(b) ?? [];
-    listB.push(a);
-    adjacency.set(b, listB);
+    if (body.physicsMode === 0) continue;
+    if (body.boneIndex < 0 || body.boneIndex >= boneCount) continue;
+    const existing = bodyByBone.get(body.boneIndex);
+    if (existing === undefined || hitRadiusOf(body, scale) > hitRadiusOf(pmx.rigidBodies[existing], scale)) {
+      bodyByBone.set(body.boneIndex, i);
+    }
+  }
+  const jointSprings = collectJointSprings(pmx, scale);
+
+  const children: number[][] = pmx.bones.map(() => []);
+  for (let i = 0; i < boneCount; i++) {
+    const parent = parentOf(i);
+    if (parent >= 0) children[parent].push(i);
   }
 
-  const visitedEdges = new Set<string>();
-  const edgeKey = (a: number, b: number) => (a < b ? `${a}:${b}` : `${b}:${a}`);
-  const chains: number[][] = [];
-  for (const [seedA, seedB] of edges) {
-    if (visitedEdges.has(edgeKey(seedA, seedB))) continue;
-    const chain = [seedA, seedB];
-    visitedEdges.add(edgeKey(seedA, seedB));
-    // Extend forward, then backward.
-    for (const direction of [1, -1] as const) {
-      for (;;) {
-        const end = direction === 1 ? chain[chain.length - 1] : chain[0];
-        const next = (adjacency.get(end) ?? []).find(
-          (candidate) =>
-            !visitedEdges.has(edgeKey(end, candidate)) && !chain.includes(candidate),
-        );
-        if (next === undefined) break;
-        visitedEdges.add(edgeKey(end, next));
-        if (direction === 1) chain.push(next);
-        else chain.unshift(next);
-      }
+  // Does a subtree contain a bone with a dynamic body? Prunes the walk and
+  // distinguishes branch points from ordinary children. Malformed parent
+  // cycles are cut by the `visiting` guard.
+  const hasPhysics = new Array<boolean | undefined>(boneCount).fill(undefined);
+  const visiting = new Set<number>();
+  const subtreeHasPhysics = (node: number): boolean => {
+    const cached = hasPhysics[node];
+    if (cached !== undefined) return cached;
+    if (visiting.has(node)) return false;
+    visiting.add(node);
+    let found = bodyByBone.has(node);
+    for (const child of children[node]) {
+      if (subtreeHasPhysics(child)) found = true;
     }
-    chains.push(chain);
-  }
+    visiting.delete(node);
+    hasPhysics[node] = found;
+    return found;
+  };
 
   const springs: any[] = [];
-  for (const chain of chains) {
-    // Orient the chain ancestor → descendant when possible.
-    if (
-      chain.length > 1 &&
-      isAncestor(pmx.rigidBodies[chain[chain.length - 1]].boneIndex, pmx.rigidBodies[chain[0]].boneIndex, parentOf)
-    ) {
-      chain.reverse();
+  const emitSpring = (run: number[]): void => {
+    if (run.length === 0) return;
+    let ownMask = 0;
+    let ownGroups = 0;
+    for (const boneIndex of run) {
+      const body = pmx.rigidBodies[bodyByBone.get(boneIndex)!];
+      ownMask |= body.collisionMask;
+      ownGroups |= 1 << (body.group & 0x0f);
     }
-    let run: number[] = [];
-    const flush = () => {
-      if (run.length >= 2) {
-        springs.push({
-          name: `spring_${springs.length}`,
-          joints: run.map((bodyIndex) => {
-            const body = pmx.rigidBodies[bodyIndex];
-            return {
-              node: body.boneIndex,
-              hitRadius: hitRadiusOf(body, scale),
-              stiffness: 1,
-              gravityPower: 0.5,
-              gravityDir: [0, -1, 0],
-              dragForce: 0.4,
-            };
-          }),
-          colliderGroups: colliders.length > 0 ? [0] : [],
-        });
-      }
-      run = [];
-    };
-    for (const bodyIndex of chain) {
-      const bone = pmx.rigidBodies[bodyIndex].boneIndex;
-      if (run.length === 0) {
-        run.push(bodyIndex);
-        continue;
-      }
-      const prevBone = pmx.rigidBodies[run[run.length - 1]].boneIndex;
-      // VRM springs must be a single ancestor→descendant chain (strictly
-      // descending: a repeated bone node is not a valid chain link).
-      if (bone !== prevBone && isAncestor(prevBone, bone, parentOf)) run.push(bodyIndex);
-      else {
-        flush();
-        run = [bodyIndex];
+    // MMD collides a body with a group when either side's mask names the
+    // other's group; mirror that onto VRM collider groups.
+    const groups: number[] = [];
+    for (const [mmdGroup, groupIndex] of colliderGroupByMmdGroup) {
+      if (
+        (ownMask & (1 << mmdGroup)) !== 0 ||
+        ((staticMaskByGroup.get(mmdGroup) ?? 0) & ownGroups) !== 0
+      ) {
+        groups.push(groupIndex);
       }
     }
-    flush();
+    springs.push({
+      name: `spring_${springs.length}`,
+      joints: run.map((boneIndex) => {
+        const body = pmx.rigidBodies[bodyByBone.get(boneIndex)!];
+        const joint = jointSprings.get(bodyByBone.get(boneIndex)!);
+        const mass = Math.max(body.mass, 1e-4);
+        const lever = joint?.lever ?? 0.05;
+        const limit = joint?.limit ?? 0.5;
+        // Gravity torque the joint has to hold, and the spring constant that
+        // actually resists it (the joint limits add stiffness when there is no
+        // explicit spring).
+        const torque = mass * MMD_GRAVITY * lever;
+        const k = Math.max(joint?.k ?? 0, torque / Math.max(limit, 1e-3));
+        const stiffness = Math.min(
+          MAX_STIFFNESS,
+          Math.max(MIN_STIFFNESS, (k * STIFFNESS_AT_REF) / STIFFNESS_REF),
+        );
+        // Equilibrium sag angle: sin θ = torque / k, capped by the joint limit.
+        const sag = Math.min(limit, Math.atan2(torque, k));
+        return {
+          node: boneIndex,
+          hitRadius: hitRadiusOf(body, scale),
+          stiffness,
+          gravityPower: Math.min(MAX_GRAVITY, Math.max(0, Math.sin(sag) * stiffness)),
+          gravityDir: [0, -1, 0],
+          // MMD damping is the velocity retention per step, like VRM drag.
+          dragForce: Math.min(0.95, Math.max(0.05, body.linearDamping)),
+        };
+      }),
+      colliderGroups: groups,
+    });
+  };
+
+  // Collect physics bones down one path. At a branch, finish the shared prefix
+  // as its own spring and continue each branch as a fresh linear chain; the
+  // prefix spring is emitted first so consumers update it before its branches.
+  const walked = new Set<number>();
+  const walk = (node: number, run: number[]): void => {
+    if (walked.has(node)) return; // guards malformed parent cycles
+    walked.add(node);
+    if (bodyByBone.has(node)) run.push(node);
+    const branches = children[node].filter((child) => subtreeHasPhysics(child));
+    if (branches.length === 0) {
+      emitSpring(run);
+    } else if (branches.length === 1) {
+      walk(branches[0], run);
+    } else {
+      emitSpring(run);
+      for (const branch of branches) walk(branch, []);
+    }
+  };
+
+  const hasPhysicsAncestor = (bone: number): boolean => {
+    let current = parentOf(bone);
+    for (let guard = 0; current >= 0 && guard <= boneCount; guard++) {
+      if (bodyByBone.has(current)) return true;
+      current = parentOf(current);
+    }
+    return false;
+  };
+  for (const bone of bodyByBone.keys()) {
+    if (!hasPhysicsAncestor(bone)) walk(bone, []);
   }
 
   if (colliders.length === 0 && springs.length === 0) return null;
-
-  const colliderGroups =
-    colliders.length > 0
-      ? [{ name: 'PMX_Colliders', colliders: colliders.map((_, i) => i) }]
-      : [];
-
-  // Keep only springs whose collider group actually exists.
-  for (const spring of springs) {
-    spring.colliderGroups = colliderGroups.length > 0 ? [0] : [];
-  }
 
   return { specVersion: '1.0', colliders, colliderGroups, springs };
 }
