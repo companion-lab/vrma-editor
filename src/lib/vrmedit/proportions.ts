@@ -101,7 +101,9 @@ export const BODY_SHAPE_PARAMS: { param: BodyShapeParam; label: string }[] = [
 export const BODY_SHAPE_GIRTH: Partial<Record<BodyShapeParam, string[]>> = {
   neckThickness: ['neck'],
   bodyThickness: ['spine', 'chest', 'upperChest'],
-  chestSize: ['upperChest', 'chest'],
+  // chestSize is deliberately absent: it enlarges the breasts through their own
+  // dedicated chain roots instead of thickening the ribcage. See isBreastRootBone
+  // and the breast pass in live.ts / exportModel.ts.
   belly: ['spine'],
   hipsWidth: ['hips'],
   armThickness: ['leftUpperArm', 'rightUpperArm', 'leftLowerArm', 'rightLowerArm'],
@@ -140,4 +142,46 @@ export function legLengthFactor(bodyShape: Record<string, number>): number {
   const h = bodyShape.height ?? 1;
   const l = bodyShape.legLength ?? 1;
   return h * l;
+}
+
+// --- Breast size (the "Chest size" slider) ---
+// chestSize enlarges the breasts through the model's dedicated breast chain
+// roots rather than thickening the ribcage. These are extra (non-humanoid)
+// bones, so the humanoid map cannot resolve them — they are matched by name and
+// parent. Only the top bone of each side's chain is scaled uniformly; its tip
+// and physics children inherit the scale, so scaling them too would apply the
+// factor twice. Observed rig conventions:
+//   LeftBreast / RightBreast          PMX-converted & generic VRM
+//   J_Sec_L_Bust1 / J_Sec_R_Bust1     VRoid (Bust2 is a child chain bone)
+//   左胸 / 右胸                         Japanese PMX/VRM
+// The central BreastBow / *BraBow physics-accessory chain and the Japanese
+// 左胸変形 / 右胸変形 helper bones are excluded: the bow is a separate accessory
+// chain and the helpers pivot elsewhere, so scaling them distorts rather than
+// enlarges the breast.
+const BREAST_BONE_NAME_RE = /(?:breast|bust|胸|乳|おっぱい)/i;
+const BREAST_BONE_SKIP_RE = /(?:bow|変形|deform|_end$|先$)/i;
+
+/**
+ * Whether a named node is the root of one breast chain — the single bone per
+ * side the Chest size slider scales. `parentName` is the node's parent name
+ * ('' / null / undefined when it has none). Shared by the live three.js pass and
+ * the glTF JSON export so both select exactly the same bones.
+ */
+export function isBreastRootBone(
+  name: string | null | undefined,
+  parentName: string | null | undefined,
+): boolean {
+  if (!name || !BREAST_BONE_NAME_RE.test(name)) return false;
+  if (BREAST_BONE_SKIP_RE.test(name)) return false;
+  // A breast bone whose parent is itself a breast chain bone is a child
+  // (Bust2 under Bust1, the tip/end under the root) and inherits the root
+  // scale — only the root is scaled.
+  if (
+    parentName &&
+    BREAST_BONE_NAME_RE.test(parentName) &&
+    !BREAST_BONE_SKIP_RE.test(parentName)
+  ) {
+    return false;
+  }
+  return true;
 }

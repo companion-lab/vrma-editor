@@ -333,8 +333,14 @@ const exportAnimation = obj(
 );
 
 const saveModel = obj(
-  'Download the model as .vrm with all current edits (materials, hidden parts, expressions, proportions, meta) baked in.',
-  {},
+  'Download the model with all current edits (materials, hidden parts, expressions, proportions, meta) baked in. format "vrm" (default) saves a .vrm; "pmx" exports an MMD PMX packaged in a .zip together with its textures.',
+  {
+    format: {
+      type: 'string',
+      enum: ['vrm', 'pmx'],
+      description: 'Output format: "vrm" (default) or "pmx" (MMD, zipped with textures).',
+    },
+  },
 );
 
 const screenshot = obj(
