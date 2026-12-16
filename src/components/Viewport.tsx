@@ -344,6 +344,15 @@ export function Viewport() {
 
       refs.vrmRoot.clear();
       refs.vrmRoot.add(vrm.scene);
+      // Skinned-mesh bounding volumes come from the bind pose, but posing,
+      // animations, expressions and proportion edits move the geometry far
+      // outside them. Zooming in tightens the frustum until three.js culls
+      // visible parts (the face vanishing when you zoom in is the classic
+      // symptom), so the model's meshes opt out of frustum culling. Worn
+      // wardrobe parts do the same (lib/wardrobe/wear.ts).
+      vrm.scene.traverse((o) => {
+        if ((o as THREE.Mesh).isMesh) o.frustumCulled = false;
+      });
 
       // frame camera on the model
       const bbox = new THREE.Box3().setFromObject(vrm.scene);
