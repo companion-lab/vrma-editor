@@ -25,7 +25,9 @@ import { parseVRMA } from '../lib/vrma/parse';
 import type { VrmaData } from '../lib/vrma/parse';
 import { buildVRMA } from '../lib/vrma/build';
 import { exportEditedModel } from '../lib/vrmedit/exportModel';
-import { importPmxFiles, importPmxFromUrl, type PmxImportResult } from '../lib/pmx/import';
+import { exportEditedModelAsPmxZip } from '../lib/vrmedit/exportPmx';
+import { importPmxFiles, importPmxFromUrl } from '../lib/pmx/import';
+import { importUnityPackageFiles } from '../lib/unity/import';
 
 export function Toolbar() {
   const modelName = useEditor((s) => s.modelName);
@@ -45,6 +47,7 @@ export function Toolbar() {
   const videoInputRef = useRef<HTMLInputElement>(null);
   const [exporting, setExporting] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [exportingPmx, setExportingPmx] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   const modelsWrapRef = useRef<HTMLDivElement>(null);
 
@@ -80,23 +83,34 @@ export function Toolbar() {
   }, [modelsOpen]);
 
   const isPmxName = (name: string) => /\.pmx$/i.test(name);
+  const isUnityPackageName = (name: string) => /\.unitypackage$/i.test(name);
 
-  // PMX is not a VRM/glTF container, so it goes through the converter first and
-  // the resulting VRM bytes are loaded like any other model (blob URL).
-  const openConvertedModel = (result: PmxImportResult, sourceName: string) => {
+  /** Common shape of the converters' output (PMX and UnityPackage). */
+  interface ConvertedModel {
+    buffer: ArrayBuffer;
+    name: string;
+    texturesFound: number;
+    texturesReferenced: number;
+    missingTextures: string[];
+  }
+
+  // PMX and .unitypackage are not VRM/glTF containers, so they go through a
+  // converter first and the resulting VRM bytes are loaded like any other
+  // model (blob URL).
+  const openConvertedModel = (result: ConvertedModel, sourceName: string, missingHint?: string) => {
     const st = useEditor.getState();
     const url = URL.createObjectURL(new Blob([result.buffer], { type: 'model/gltf-binary' }));
     if (st.modelUrl?.startsWith('blob:')) URL.revokeObjectURL(st.modelUrl);
     st.setModelUrl(url, result.name);
     const missing = result.missingTextures;
     if (missing.length > 0) {
-      console.warn('PMX textures not embedded:', missing);
+      console.warn('Textures not embedded:', missing);
       const shown = missing.slice(0, 3).join(', ');
       const more = missing.length > 3 ? ` and ${missing.length - 3} more` : '';
       st.setStatus(
         'info',
-        `Converted ${sourceName} → ${result.name}, but ${missing.length} texture(s) were not found or could not be decoded (${shown}${more}). ` +
-          'Use "Open folder…" or select the .pmx together with its texture files.',
+        `Converted ${sourceName} → ${result.name}, but ${missing.length} texture(s) were not found or could not be decoded (${shown}${more}).` +
+          (missingHint ? ` ${missingHint}` : ''),
       );
     } else {
       st.setStatus(
@@ -109,12 +123,32 @@ export function Toolbar() {
   const openModel = async (files: FileList | File[]) => {
     const list = Array.from(files);
     if (list.length === 0) return;
+    if (list.some((file) => isUnityPackageName(file.name))) {
+      const st = useEditor.getState();
+      const pkg = list.find((file) => isUnityPackageName(file.name))!;
+      st.setStatus('info', `Importing ${pkg.name} (UnityPackage → VRM)…`);
+      try {
+        openConvertedModel(
+          await importUnityPackageFiles(list),
+          pkg.name,
+          'Some materials reference textures that are not included in the package.',
+        );
+      } catch (err) {
+        console.error(err);
+        st.setStatus('error', `UnityPackage import failed: ${(err as Error).message}`);
+      }
+      return;
+    }
     if (list.some((file) => isPmxName(file.name))) {
       const st = useEditor.getState();
       const pmx = list.find((file) => isPmxName(file.name))!;
       st.setStatus('info', `Converting ${pmx.name} (PMX → VRM)…`);
       try {
-        openConvertedModel(await importPmxFiles(list), pmx.name);
+        openConvertedModel(
+          await importPmxFiles(list),
+          pmx.name,
+          'Use "Open folder…" or select the .pmx together with its texture files.',
+        );
       } catch (err) {
         console.error(err);
         st.setStatus('error', `PMX conversion failed: ${(err as Error).message}`);
@@ -246,6 +280,35 @@ export function Toolbar() {
     }
   };
 
+  const exportPmx = async () => {
+    const st = useEditor.getState();
+    if (!st.modelUrl || !st.vrm) return;
+    setExportingPmx(true);
+    st.setStatus('info', 'Exporting PMX…');
+    try {
+      const bytes = st.originalModelBytes ?? (await (await fetch(st.modelUrl)).arrayBuffer());
+      // Re-read after the (possible) fetch so the newest edits go out.
+      const cur = useEditor.getState();
+      const result = await exportEditedModelAsPmxZip(bytes, cur.modelEdits, cur.modelAssociations, cur.worn);
+      const blob = new Blob([result.zip.buffer as ArrayBuffer], { type: 'application/zip' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = result.filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      const s = result.stats;
+      st.setStatus(
+        'ok',
+        `Exported PMX (${s.vertices} vertices, ${s.materials} materials, ${s.bones} bones, ${s.morphs} morphs, ${s.textures} textures) + ZIP`,
+      );
+    } catch (err) {
+      console.error(err);
+      st.setStatus('error', `PMX export failed: ${(err as Error).message}`);
+    } finally {
+      setExportingPmx(false);
+    }
+  };
+
   const currentLibraryName = modelLibrary.find((m) => m.url === modelUrl)?.name;
 
   return (
@@ -298,7 +361,7 @@ export function Toolbar() {
                 modelDirInputRef.current?.click();
               }}
             >
-              <FolderSearch size={13} /> Open folder… <span className="dropdown-hint">(PMX + textures)</span>
+              <FolderSearch size={13} /> Open folder… <span className="dropdown-hint">(PMX / UnityPackage + textures)</span>
             </button>
           </div>
         )}
@@ -306,7 +369,7 @@ export function Toolbar() {
       <input
         ref={modelInputRef}
         type="file"
-        accept=".vrm,.glb,.gltf,.pmx,.png,.jpg,.jpeg,.tga,.bmp,.dds,.sph,.spa"
+        accept=".vrm,.glb,.gltf,.pmx,.unitypackage,.png,.jpg,.jpeg,.tga,.bmp,.dds,.sph,.spa"
         multiple
         hidden
         onChange={(e) => {
@@ -409,6 +472,15 @@ export function Toolbar() {
         }
       >
         <Save size={14} /> Save model{editCount > 0 ? ` (${editCount})` : ''}
+      </button>
+
+      <button
+        className="btn"
+        onClick={exportPmx}
+        disabled={exportingPmx || saving || !modelUrl}
+        title="Export as MMD PMX (a .zip with the .pmx and its textures)"
+      >
+        <Download size={14} /> {exportingPmx ? 'Exporting…' : 'PMX'}
       </button>
 
       <div className="spacer" />

@@ -11,6 +11,7 @@ import { extractPosesRange, loadVideoMeta } from '../mocap/pose';
 import { retargetPoses } from '../mocap/retarget';
 import { bakeMocapGround } from '../ground';
 import { exportEditedModel } from '../vrmedit/exportModel';
+import { exportEditedModelAsPmxZip } from '../vrmedit/exportPmx';
 import {
   applyAllBoneScales,
   applyExpressionWeight,
@@ -746,13 +747,24 @@ function toolExportAnimation() {
   return { exported: filename, bytes: buffer.byteLength, keys: keyCount };
 }
 
-async function toolSaveModel() {
+async function toolSaveModel(args: { format?: unknown } = {}) {
   const st = useEditor.getState();
   if (!st.modelUrl || !st.vrm) throw new ToolError('No model is loaded.');
   const bytes = st.originalModelBytes ?? (await (await fetch(st.modelUrl)).arrayBuffer());
   const cur = useEditor.getState();
+  const base = st.modelName.replace(/\.(vrm|glb|gltf)$/i, '');
+  if (args.format === 'pmx') {
+    const result = await exportEditedModelAsPmxZip(bytes, cur.modelEdits, cur.modelAssociations);
+    downloadBlob(result.zip.buffer as ArrayBuffer, result.filename, 'application/zip');
+    return {
+      saved: result.filename,
+      bytes: result.zip.byteLength,
+      stats: result.stats,
+      edits: Object.keys(cur.modelEdits).length,
+    };
+  }
   const out = await exportEditedModel(bytes, cur.modelEdits, cur.modelAssociations);
-  const filename = safeName(`${st.modelName.replace(/\.(vrm|glb|gltf)$/i, '')}-edited`, 'vrm');
+  const filename = safeName(`${base}-edited`, 'vrm');
   downloadBlob(out, filename, 'model/gltf-binary');
   return { saved: filename, bytes: out.byteLength, edits: Object.keys(cur.modelEdits).length };
 }

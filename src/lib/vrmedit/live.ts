@@ -15,6 +15,7 @@ import {
   LENGTH_AXIS_CHILD,
   THICKEN_BONES,
   bodyShapeLengthFactor,
+  isBreastRootBone,
   legLengthFactor,
   type BodyShapeParam,
 } from './proportions';
@@ -482,6 +483,23 @@ function applyBodyShape(vrm: VRM, bodyShape: Record<string, number>): void {
         child.scale.set(child.scale.x / fx, child.scale.y / fy, child.scale.z / fz);
       }
     }
+  }
+
+  // Chest size enlarges the breasts through their dedicated chain roots
+  // (extra, non-humanoid bones matched by name) instead of thickening the
+  // ribcage. It runs after the girth/length passes: any torso child
+  // compensation is already on the breast nodes, so multiplying on top grows
+  // the breast uniformly in world space and composes with body thickness and
+  // height. The reset in applyAllBoneScales restores these nodes first (they
+  // are direct children of the editable chest bones), so the multiply is
+  // idempotent across slider drags. Models without breast bones are unaffected.
+  const chest = bodyShape.chestSize;
+  if (chest != null && Math.abs(chest - 1) >= 0.005) {
+    vrm.scene.traverse((node) => {
+      const name = node.name ?? '';
+      if (!isBreastRootBone(name, node.parent?.name)) return;
+      node.scale.multiplyScalar(chest);
+    });
   }
 }
 

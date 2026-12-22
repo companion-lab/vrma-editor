@@ -17,6 +17,7 @@ import {
   LENGTH_AXIS_CHILD,
   THICKEN_BONES,
   bodyShapeLengthFactor,
+  isBreastRootBone,
   legLengthFactor,
   type BodyShapeParam,
 } from './proportions';
@@ -517,6 +518,29 @@ function applyFaceShapeEdits(json: Record<string, any>, face: Record<string, num
   }
 }
 
+/** Chest size → breast chain roots. Mirrors the live breast pass: uniformly
+ *  scale the top bone of each breast chain (LeftBreast/RightBreast,
+ *  J_Sec_*_Bust1, 左胸/右胸), matched by name + parent so tip/physics/secondary
+ *  children, the BreastBow accessory and the 変形 helpers are skipped. Breast
+ *  bones are extra (non-humanoid), so the humanoid map cannot resolve them.
+ *  Runs after the girth/length compensation in applyBoneScaleEdits so it
+ *  composes with body thickness / height; export starts from pristine JSON, so
+ *  there is no prior scale to reset. */
+function applyBreastShapeEdits(json: Record<string, any>, bodyShape: Record<string, number> = {}): void {
+  const value = bodyShape.chestSize;
+  if (value == null || Math.abs(value - 1) < 0.005) return;
+  const nodes = json.nodes ?? [];
+  const parent = new Map<number, number>();
+  nodes.forEach((n: any, i: number) => (n.children ?? []).forEach((c: number) => parent.set(c, i)));
+  nodes.forEach((node: any, i: number) => {
+    const name = node.name ?? '';
+    const pIdx = parent.get(i);
+    const parentName = pIdx != null ? nodes[pIdx]?.name ?? '' : '';
+    if (!isBreastRootBone(name, parentName)) return;
+    node.scale = (node.scale ?? [1, 1, 1]).map((v: number) => v * value);
+  });
+}
+
 function applyBoneScaleEdits(
   json: Record<string, any>,
   boneScale: Record<string, number>,
@@ -664,4 +688,8 @@ function applyBoneScaleEdits(
       hips.translation = [t[0], t[1] + (legFactor - 1) * span0, t[2]];
     }
   }
+
+  // Chest size → breast roots, after all torso girth/length compensation so the
+  // baked GLB matches the live preview (see applyBreastShapeEdits).
+  applyBreastShapeEdits(json, bodyShape);
 }

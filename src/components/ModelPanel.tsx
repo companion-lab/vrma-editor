@@ -1107,7 +1107,8 @@ export function ModelPanel() {
     <div className="panel-body model-body">
       <div className="model-hint">
         Editing <b title={modelName}>{modelName}</b> — changes preview live; use
-        <b> Save model</b> (toolbar) to download an edited .vrm.
+        <b> Save model</b> (toolbar) to download an edited .vrm, or <b>PMX</b> to export an MMD
+        .pmx (zipped with its textures).
       </div>
       <Section title="Wardrobe">
         <WardrobeSection />

@@ -15,6 +15,7 @@
 // (textures.ts decodes them in the browser). It returns the complete VRM bytes.
 
 import { writeGlb } from '../vrmedit/glb';
+import { ATTR, COMPONENT, ELEMENT, GltfBuilder } from '../vrmedit/gltfBuilder';
 import {
   parsePmx,
   type PmxBone,
@@ -154,8 +155,9 @@ const FINGERS: { jp: string; vrm: string; segments: [string, string, string] }[]
   { jp: '小指', vrm: 'Little', segments: ['Proximal', 'Intermediate', 'Distal'] },
 ];
 
-/** VRM 1.0 humanoid bone → PMX Japanese bone name candidates (first match wins). */
-function humanoidCandidates(): Record<string, string[]> {
+/** VRM 1.0 humanoid bone → PMX Japanese bone name candidates (first match wins).
+ *  Exported so the PMX exporter can reverse it. */
+export function humanoidCandidates(): Record<string, string[]> {
   const map: Record<string, string[]> = {
     hips: ['下半身', 'センター'],
     spine: ['上半身', '上半身2'],
@@ -483,85 +485,6 @@ function influencesOf(vertex: PmxVertex, boneCount: number): Influence[] {
   const top = raw.slice(0, 4);
   sum = top.reduce((s, inf) => s + inf.weight, 0);
   return top.map((inf) => ({ bone: inf.bone, weight: inf.weight / sum }));
-}
-
-// ---------------------------------------------------------------------------
-// Binary buffer builder
-// ---------------------------------------------------------------------------
-
-const COMPONENT = {
-  UNSIGNED_SHORT: 5123,
-  UNSIGNED_INT: 5125,
-  FLOAT: 5126,
-} as const;
-
-const ATTR = 34962; // ARRAY_BUFFER
-const ELEMENT = 34963; // ELEMENT_ARRAY_BUFFER
-
-class GltfBuilder {
-  json: Record<string, any>;
-  private chunks: Uint8Array[] = [];
-  private length = 0;
-
-  constructor(json: Record<string, any>) {
-    this.json = json;
-  }
-
-  get byteLength(): number {
-    return this.length;
-  }
-
-  addView(bytes: Uint8Array, target?: number): number {
-    const pad = (4 - (this.length % 4)) % 4;
-    if (pad > 0) {
-      this.chunks.push(new Uint8Array(pad));
-      this.length += pad;
-    }
-    const offset = this.length;
-    this.chunks.push(bytes);
-    this.length += bytes.length;
-    const views: any[] = (this.json.bufferViews ??= []);
-    views.push({
-      buffer: 0,
-      byteOffset: offset,
-      byteLength: bytes.length,
-      ...(target !== undefined ? { target } : {}),
-    });
-    return views.length - 1;
-  }
-
-  addAccessor(
-    data: Float32Array | Uint16Array | Uint32Array,
-    componentType: number,
-    type: string,
-    count: number,
-    extra: Record<string, any> = {},
-    target?: number,
-  ): number {
-    const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-    const view = this.addView(bytes, target);
-    const accessors: any[] = (this.json.accessors ??= []);
-    accessors.push({ bufferView: view, componentType, count, type, ...extra });
-    return accessors.length - 1;
-  }
-
-  addImage(png: Uint8Array): number {
-    const view = this.addView(png);
-    const images: any[] = (this.json.images ??= []);
-    images.push({ bufferView: view, mimeType: 'image/png' });
-    return images.length - 1;
-  }
-
-  finish(): Uint8Array {
-    const pad = (4 - (this.length % 4)) % 4;
-    const out = new Uint8Array(this.length + pad);
-    let offset = 0;
-    for (const chunk of this.chunks) {
-      out.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return out;
-  }
 }
 
 // ---------------------------------------------------------------------------
